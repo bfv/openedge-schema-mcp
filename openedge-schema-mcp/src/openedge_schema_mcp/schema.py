@@ -9,6 +9,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 
 from .df_parser import Property, Statement, parse_df_document, trailer_codepage
 
@@ -186,7 +187,9 @@ class SchemaCatalog:
 
     def __init__(self, project_file: Path | str | None = None) -> None:
         self.project_file = Path(project_file or "openedge-project.json").resolve()
-        self._schemas: dict[str, DatabaseSchema] = {}
+        # Parsed schemas keyed by database and .df path, with the file signature they were parsed from.
+        self._schemas: dict[tuple[str, Path], tuple[tuple[int, int], DatabaseSchema]] = {}
+        self._schemas_lock = threading.Lock()
 
     def databases(self) -> list[dict[str, object]]:
         project = self._project()
@@ -200,13 +203,19 @@ class SchemaCatalog:
         ]
 
     def schema(self, database_name: str) -> DatabaseSchema:
-        key = database_name.casefold()
-        if key not in self._schemas:
-            connection = self._connection(database_name)
-            self._schemas[key] = parse_df(
-                database_name=connection["name"], schema_file=self._schema_path(connection)
-            )
-        return self._schemas[key]
+        """Return the parsed schema, parsing the .df again only when the file has changed."""
+        connection = self._connection(database_name)
+        schema_path = self._schema_path(connection)
+        key = (connection["name"].casefold(), schema_path)
+        signature = _file_signature(schema_path)
+        with self._schemas_lock:
+            cached = self._schemas.get(key)
+            if cached is not None and signature is not None and cached[0] == signature:
+                return cached[1]
+            schema = parse_df(database_name=connection["name"], schema_file=schema_path)
+            if signature is not None:
+                self._schemas[key] = (signature, schema)
+            return schema
 
     def relationships(
         self, database_name: str, table_name: str | None = None, direction: str = "both"
@@ -534,6 +543,14 @@ class SchemaCatalog:
         except KeyError as error:
             raise ValueError(f"Relationship field was not found in {table.name} ({relations_file})") from error
         return RelationshipEndpoint(database=self.schema(database_name).name, table=table.name, fields=fields)
+
+
+def _file_signature(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
 
 
 def parse_df(database_name: str, schema_file: Path | str) -> DatabaseSchema:

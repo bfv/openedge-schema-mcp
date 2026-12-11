@@ -15,8 +15,16 @@ from .schema_diff import compare_schema_versions as _compare_schema_versions
 mcp = MCPServer("OpenEdge Schema", version=package_version("openedge-schema-mcp"))
 
 
+_catalogs: dict[Path, SchemaCatalog] = {}
+
+
 def catalog() -> SchemaCatalog:
-    return SchemaCatalog(Path(os.environ.get("OPENEDGE_PROJECT_FILE", "openedge-project.json")))
+    """Return one shared catalog per project file, so parsed .df files are reused across tool calls."""
+    project_file = Path(os.environ.get("OPENEDGE_PROJECT_FILE", "openedge-project.json")).resolve()
+    shared = _catalogs.get(project_file)
+    if shared is None:
+        shared = _catalogs.setdefault(project_file, SchemaCatalog(project_file))
+    return shared
 
 
 @mcp.tool()
