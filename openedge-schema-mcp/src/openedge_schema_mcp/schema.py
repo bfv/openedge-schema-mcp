@@ -190,6 +190,11 @@ class SchemaCatalog:
         # Parsed schemas keyed by database and .df path, with the file signature they were parsed from.
         self._schemas: dict[tuple[str, Path], tuple[tuple[int, int], DatabaseSchema]] = {}
         self._schemas_lock = threading.Lock()
+        # The project file contents, with the file signature they were read from.
+        self._project_cache: tuple[tuple[int, int], dict[str, object]] | None = None
+        # Validated relationships, valid while the relationship files and the schemas they refer to are unchanged.
+        self._relationships_cache: _RelationshipCache | None = None
+        self._relationships_lock = threading.RLock()
 
     def databases(self) -> list[dict[str, object]]:
         project = self._project()
@@ -241,9 +246,10 @@ class SchemaCatalog:
         visited = set(frontier)
         related: list[dict[str, object]] = []
 
+        relationships = self._load_relationships()
         for current_depth in range(1, depth + 1):
             next_frontier: set[tuple[str, str]] = set()
-            for relationship in self._load_relationships():
+            for relationship in relationships:
                 endpoints = (relationship.from_endpoint, relationship.to_endpoint)
                 for endpoint, other_endpoint in (endpoints, endpoints[::-1]):
                     if (endpoint.database.casefold(), endpoint.table.casefold()) not in frontier:
@@ -340,46 +346,44 @@ class SchemaCatalog:
         if start == target:
             return []
 
+        neighbours = self._relationship_index()
         paths: list[tuple[tuple[str, str], list[Relationship]]] = [(start, [])]
         visited = {start}
         for _ in range(max_depth):
             next_paths: list[tuple[tuple[str, str], list[Relationship]]] = []
             for endpoint, path in paths:
-                for relationship in self._load_relationships():
-                    for current, other in (
-                        (relationship.from_endpoint, relationship.to_endpoint),
-                        (relationship.to_endpoint, relationship.from_endpoint),
-                    ):
-                        other_key = (other.database.casefold(), other.table.casefold())
-                        if (current.database.casefold(), current.table.casefold()) != endpoint or other_key in visited:
-                            continue
-                        next_path = [*path, relationship]
-                        if other_key == target:
-                            return [relationship_details(item) for item in next_path]
-                        visited.add(other_key)
-                        next_paths.append((other_key, next_path))
+                for relationship, other_key in neighbours.get(endpoint, ()):
+                    if other_key in visited:
+                        continue
+                    next_path = [*path, relationship]
+                    if other_key == target:
+                        return [relationship_details(item) for item in next_path]
+                    visited.add(other_key)
+                    next_paths.append((other_key, next_path))
             paths = next_paths
+            if not paths:
+                break
         return []
 
     def suggested_relationships(self, database_name: str, table_name: str | None = None) -> list[dict[str, object]]:
         source_schema = self.schema(database_name)
         source_tables = [source_schema.table(table_name)] if table_name else source_schema.tables.values()
+        # Fields that are the only component of a unique index, by name, in table order.
+        unique_keys: dict[str, list[tuple[Table, Field]]] = {}
+        for target_table in source_schema.tables.values():
+            single_field_keys = {
+                index.fields[0].casefold() for index in target_table.indexes if index.unique and len(index.fields) == 1
+            }
+            for target_field in target_table.fields:
+                if target_field.name.casefold() in single_field_keys:
+                    unique_keys.setdefault(target_field.name.casefold(), []).append((target_table, target_field))
         suggestions: list[dict[str, object]] = []
         for source_table in source_tables:
             for source_field in source_table.fields:
-                for target_table in source_schema.tables.values():
+                for target_table, target_field in unique_keys.get(source_field.name.casefold(), ()):
                     if target_table.name.casefold() == source_table.name.casefold():
                         continue
-                    target_field = next(
-                        (field for field in target_table.fields if field.name.casefold() == source_field.name.casefold()),
-                        None,
-                    )
-                    if target_field is None or target_field.data_type.casefold() != source_field.data_type.casefold():
-                        continue
-                    if not any(
-                        index.unique and [field.casefold() for field in index.fields] == [target_field.name.casefold()]
-                        for index in target_table.indexes
-                    ):
+                    if target_field.data_type.casefold() != source_field.data_type.casefold():
                         continue
                     suggestions.append(
                         {
@@ -430,12 +434,20 @@ class SchemaCatalog:
         return {"created": True, "relationship": relationship_details(relationship)}
 
     def _project(self) -> dict[str, object]:
+        """Return the project file contents, reading the file again only when it has changed."""
+        signature = _file_signature(self.project_file)
+        cached = self._project_cache
+        if cached is not None and signature is not None and cached[0] == signature:
+            return cached[1]
         try:
-            return json.loads(self.project_file.read_text(encoding="utf-8"))
+            project = json.loads(self.project_file.read_text(encoding="utf-8"))
         except FileNotFoundError as error:
             raise ValueError(f"OpenEdge project file was not found: {self.project_file}") from error
         except json.JSONDecodeError as error:
             raise ValueError(f"OpenEdge project file is not valid JSON: {self.project_file}") from error
+        if signature is not None:
+            self._project_cache = (signature, project)
+        return project
 
     def _connection(self, database_name: str) -> dict[str, object]:
         for connection in self._project().get("dbConnections", []):
@@ -455,11 +467,44 @@ class SchemaCatalog:
         return (database.casefold(), table.casefold())
 
     def _load_relationships(self) -> list[Relationship]:
-        relationships: list[Relationship] = []
+        return self._relationship_cache().relationships
+
+    def _relationship_index(self) -> dict[tuple[str, str], list[tuple[Relationship, tuple[str, str]]]]:
+        return self._relationship_cache().neighbours
+
+    def _relationship_cache(self) -> _RelationshipCache:
+        """Return the validated relationships, reading the files again only when they or their schemas changed."""
         relations_directory = self._relationships_directory()
-        if not relations_directory.is_dir():
-            return relationships
-        for relations_file in sorted(relations_directory.glob("*.json")):
+        files = sorted(relations_directory.glob("*.json")) if relations_directory.is_dir() else []
+        signatures = tuple((path, _file_signature(path)) for path in files)
+        with self._relationships_lock:
+            cached = self._relationships_cache
+            if (
+                cached is not None
+                and cached.directory == relations_directory
+                and cached.files == signatures
+                and all(self.schema(name) is schema for name, schema in cached.schemas.items())
+            ):
+                return cached
+            schemas: dict[str, DatabaseSchema] = {}
+            relationships = self._read_relationship_files(files, schemas)
+            neighbours: dict[tuple[str, str], list[tuple[Relationship, tuple[str, str]]]] = {}
+            for relationship in relationships:
+                for current, other in (
+                    (relationship.from_endpoint, relationship.to_endpoint),
+                    (relationship.to_endpoint, relationship.from_endpoint),
+                ):
+                    neighbours.setdefault((current.database.casefold(), current.table.casefold()), []).append(
+                        (relationship, (other.database.casefold(), other.table.casefold()))
+                    )
+            cache = _RelationshipCache(relations_directory, signatures, schemas, relationships, neighbours)
+            if all(signature is not None for _, signature in signatures):
+                self._relationships_cache = cache
+            return cache
+
+    def _read_relationship_files(self, files: list[Path], schemas: dict[str, DatabaseSchema]) -> list[Relationship]:
+        relationships: list[Relationship] = []
+        for relations_file in files:
             try:
                 document = json.loads(relations_file.read_text(encoding="utf-8"))
             except json.JSONDecodeError as error:
@@ -471,7 +516,7 @@ class SchemaCatalog:
             if not isinstance(entries, list):
                 raise ValueError(f"Relationship file has no relationships array: {relations_file}")
             for entry in entries:
-                relationships.append(self._parse_relationship(entry, default_database, relations_file))
+                relationships.append(self._parse_relationship(entry, default_database, relations_file, schemas))
         return relationships
 
     def _relationships_directory(self) -> Path:
@@ -508,7 +553,11 @@ class SchemaCatalog:
         temporary_path.replace(relations_file)
 
     def _parse_relationship(
-        self, entry: object, default_database: str, relations_file: Path
+        self,
+        entry: object,
+        default_database: str,
+        relations_file: Path,
+        schemas: dict[str, DatabaseSchema] | None = None,
     ) -> Relationship:
         if not isinstance(entry, dict):
             raise ValueError(f"Relationship must be an object in {relations_file}")
@@ -516,8 +565,8 @@ class SchemaCatalog:
         if cardinality not in {"many-to-one", "one-to-one", "many-to-many"}:
             raise ValueError(f"Relationship has an invalid cardinality in {relations_file}")
         relationship = Relationship(
-            from_endpoint=self._parse_endpoint(entry.get("from"), default_database, relations_file),
-            to_endpoint=self._parse_endpoint(entry.get("to"), default_database, relations_file),
+            from_endpoint=self._parse_endpoint(entry.get("from"), default_database, relations_file, schemas),
+            to_endpoint=self._parse_endpoint(entry.get("to"), default_database, relations_file, schemas),
             cardinality=cardinality,
             name=entry.get("name"),
             description=entry.get("description"),
@@ -526,7 +575,13 @@ class SchemaCatalog:
             raise ValueError(f"Relationship field counts do not match in {relations_file}")
         return relationship
 
-    def _parse_endpoint(self, endpoint: object, default_database: str, relations_file: Path) -> RelationshipEndpoint:
+    def _parse_endpoint(
+        self,
+        endpoint: object,
+        default_database: str,
+        relations_file: Path,
+        schemas: dict[str, DatabaseSchema] | None = None,
+    ) -> RelationshipEndpoint:
         if not isinstance(endpoint, dict):
             raise ValueError(f"Relationship endpoint must be an object in {relations_file}")
         database_name = endpoint.get("database", default_database)
@@ -536,13 +591,30 @@ class SchemaCatalog:
             isinstance(field_names, list) and all(isinstance(field, str) for field in field_names) and field_names
         ):
             raise ValueError(f"Relationship endpoint is invalid in {relations_file}")
-        table = self.schema(database_name).table(table_name)
+        # Remember which schema each endpoint was checked against, so a changed .df invalidates the cache.
+        schema = schemas.get(database_name.casefold()) if schemas is not None else None
+        if schema is None:
+            schema = self.schema(database_name)
+            if schemas is not None:
+                schemas[database_name.casefold()] = schema
+        table = schema.table(table_name)
         actual_fields = {field.name.casefold(): field.name for field in table.fields}
         try:
             fields = [actual_fields[field.casefold()] for field in field_names]
         except KeyError as error:
             raise ValueError(f"Relationship field was not found in {table.name} ({relations_file})") from error
-        return RelationshipEndpoint(database=self.schema(database_name).name, table=table.name, fields=fields)
+        return RelationshipEndpoint(database=schema.name, table=table.name, fields=fields)
+
+
+@dataclass
+class _RelationshipCache:
+    directory: Path
+    files: tuple[tuple[Path, tuple[int, int] | None], ...]
+    # The schema each database name in the files resolved to when the relationships were validated.
+    schemas: dict[str, DatabaseSchema]
+    relationships: list[Relationship]
+    # For each (database, table), its relationships in file order and the table at their other end.
+    neighbours: dict[tuple[str, str], list[tuple[Relationship, tuple[str, str]]]]
 
 
 def _file_signature(path: Path) -> tuple[int, int] | None:

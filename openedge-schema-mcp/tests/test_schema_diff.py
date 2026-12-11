@@ -245,6 +245,8 @@ ADD SEQUENCE "current_sequence"
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
             subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
             subprocess.run(["git", "config", "user.name", "Schema Test"], cwd=root, check=True)
+            # A throwaway repository: do not sign its commits with the developer's global signing key.
+            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=root, check=True)
             schema_path = root / "db" / "schema.df"
             schema_path.parent.mkdir()
             schema_path.write_text(BASE_SCHEMA, encoding="utf-8")
@@ -285,6 +287,8 @@ ADD SEQUENCE "current_sequence"
             subprocess.run(["git", "add", "."], cwd=root, check=True)
             subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=root, check=True)
             subprocess.run(["git", "config", "user.name", "Schema Test"], cwd=root, check=True)
+            # A throwaway repository: do not sign its commits with the developer's global signing key.
+            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=root, check=True)
             subprocess.run(["git", "commit", "-qm", "base"], cwd=root, check=True)
             original_directory = Path.cwd()
             try:
