@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from openedge_schema_mcp.schema import SchemaCatalog
+from openedge_schema_mcp.schema import SchemaCatalog, parse_df
 
 
 REPOSITORY_ROOT = Path(__file__).parents[2]
@@ -269,3 +269,27 @@ class SchemaCatalogTests(unittest.TestCase):
             table = SchemaCatalog(project_file).schema("demo").table("Cafe")
 
         self.assertEqual("Café table", table.description)
+
+    def test_reuses_parsed_schema_until_schema_file_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project_directory = Path(directory)
+            schema_file = project_directory / "schema.df"
+            schema_file.write_text('ADD TABLE "First"\n\n', encoding="utf-8")
+            project_file = project_directory / "openedge-project.json"
+            project_file.write_text(
+                json.dumps({"dbConnections": [{"name": "demo", "schemaFile": "schema.df"}]}),
+                encoding="utf-8",
+            )
+            catalog = SchemaCatalog(project_file)
+
+            with patch("openedge_schema_mcp.schema.parse_df", wraps=parse_df) as parse:
+                first = catalog.schema("demo")
+                again = catalog.schema("DEMO")
+                self.assertIs(first, again)
+                self.assertEqual(1, parse.call_count)
+
+                schema_file.write_text('ADD TABLE "First"\n\nADD TABLE "Second"\n\n', encoding="utf-8")
+                changed = catalog.schema("demo")
+
+            self.assertEqual(2, parse.call_count)
+            self.assertEqual(["First", "Second"], [table.name for table in changed.tables.values()])
