@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import asdict
 from importlib.metadata import version as package_version
 from pathlib import Path
 
@@ -83,13 +84,13 @@ def find_field(database: str, field: str, table: str | None = None) -> list[dict
 @mcp.tool()
 def list_indexes(database: str, table: str) -> list[dict[str, object]]:
     """List indexes and ordered fields for a table."""
-    return [index.__dict__ for index in catalog().schema(database).table(table).indexes]
+    return [asdict(index) for index in catalog().schema(database).table(table).indexes]
 
 
 @mcp.tool()
 def list_sequences(database: str) -> list[dict[str, object]]:
     """List sequences defined in the database schema."""
-    return [sequence.__dict__ for sequence in catalog().schema(database).sequences]
+    return [asdict(sequence) for sequence in catalog().schema(database).sequences]
 
 
 @mcp.tool()
@@ -173,8 +174,17 @@ def compare_schema_versions(
     schema_file: str | None = None,
     database: str | None = None,
     include_delta_df: bool = False,
+    renames: list[str] | None = None,
+    unique_index_mode: str = "inactive",
 ) -> dict[str, object]:
-    """Compare two .df files or compare one workspace schema file across Git refs."""
+    """Compare two .df files or compare one workspace schema file across Git refs.
+
+    Matching and the optional delta .df follow the OpenEdge incremental dump (prodict/dump/_dmpincr.p).
+    renames uses the incremental dump rename-file format: "T,old,new", "F,table,old,new"
+    (table as named in the target) or "S,old,new"; without an entry a missing object is dropped.
+    unique_index_mode ("inactive" or "active") sets whether new unique indexes on existing tables
+    are created inactive, which then requires proutil -C idxbuild.
+    """
     return _compare_schema_versions(
         base_schema_file,
         target_schema_file,
@@ -183,6 +193,8 @@ def compare_schema_versions(
         schema_file,
         database,
         include_delta_df,
+        renames,
+        unique_index_mode,
     )
 
 

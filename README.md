@@ -113,17 +113,26 @@ compare_schema_versions(
 )
 ```
 
-Provide exactly one of these parameter sets. In Git mode, `schema_file` must be a workspace-relative `.df` path. Optionally set `database` to name the compared schema in the response. The result groups table, field, index, and sequence changes and summarizes `additive_changes`, `potential_data_migrations`, and `breaking_changes`.
+Provide exactly one of these parameter sets. In Git mode, `schema_file` must be a workspace-relative `.df` path. Optionally set `database` to name the compared schema in the response. The result groups table, field, index, and sequence changes (added, removed, renamed, modified), summarizes `additive_changes`, `potential_data_migrations`, and `breaking_changes`, and lists `warnings` such as area changes or unique indexes that are created inactive.
 
-Set `include_delta_df=true` to also return a UTF-8 Data Administration delta file in `delta_df`. It contains the required PSC trailer and byte count; it is returned as text and is not written to disk.
+Set `include_delta_df=true` to also return a UTF-8 Data Administration delta file in `delta_df`. It contains the required PSC trailer and byte count and uses the line endings of the target `.df`; it is returned as text and is not written to disk.
 
 ```text
 compare_schema_versions(
   base_schema_file="schema/before.df",
   target_schema_file="schema/current.df",
   include_delta_df=true,
+  renames=["T,Client,Customer", "F,Customer,Naam,Name"],
 )
 ```
+
+The `.df` parsing and the delta follow the OpenEdge Data Dictionary sources (`prodict/dump/_lodsddl.p`, `_dmpdefs.p` and `_dmpincr.p` in the [ADE sources](https://github.com/consultingwerk/ADE-Sourcecode/tree/OpenEdge_12_8_LTS)), so the delta is built the way *Create Incremental .df File* builds it:
+
+- Objects are matched by name, ignoring case. Without a rename entry, a table, field, or sequence that is missing in the target is dropped. Pass `renames` in the format of the incremental dump rename file (`DUMP_INC_RENAMEFILE`): `T,old,new`, `F,table,old,new` (with the table name of the target), or `S,old,new`. A renamed object keeps its data.
+- A field whose data type or extent changed is dropped and added again, so its stored values are lost. Only `integer` to `int64` is changed in place. When an index uses the field, the field is first renamed to `Z_<name>01` and dropped after the indexes are rebuilt.
+- Indexes are matched by their components (fields, data types, order, unique and word flags), so an index with the same components but another name is renamed. A changed index is renamed to `temp-<n>`, re-created, made primary when needed, and only then dropped.
+- New unique indexes on existing tables are created `INACTIVE` (the `DUMP_INC_INDEXMODE` default); run `proutil -C idxbuild` after loading. Set `unique_index_mode="active"` to create them active. A new primary index is always created active.
+- Area changes, multi-tenancy, table partitioning, constraints, encryption and buffer pool settings are not part of the delta; area and multi-tenancy differences are reported in `warnings`. The delta is a single file without the pre-deploy, trigger, post-deploy and offline sections.
 
 ## 4. Configure VS Code from GitHub
 
