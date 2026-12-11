@@ -192,8 +192,9 @@ ADD SEQUENCE "current_sequence"
         with tempfile.TemporaryDirectory() as directory:
             base_path = Path(directory) / "before.df"
             target_path = Path(directory) / "after.df"
-            base_path.write_text(base_content, encoding="utf-8")
-            target_path.write_text(target_content, encoding="utf-8")
+            # Written with CRLF on every platform: the delta uses the line endings of the target .df.
+            base_path.write_bytes(base_content.replace("\n", "\r\n").encode("utf-8"))
+            target_path.write_bytes(target_content.replace("\n", "\r\n").encode("utf-8"))
 
             result = compare_schema_versions(
                 str(base_path), str(target_path), include_delta_df=True
