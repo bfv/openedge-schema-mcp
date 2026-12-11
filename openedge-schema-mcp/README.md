@@ -37,6 +37,20 @@ Git comparisons read schema blobs directly from Git and do not change the workin
 The response groups table, field, index, and sequence changes and summarizes their
 additive, potential data-migration, and breaking classifications.
 
+Parsing follows the Data Dictionary loader (`prodict/dump/_lodsddl.p`) and the delta
+(`include_delta_df=True`) follows the incremental dump (`prodict/dump/_dmpincr.p`) of the
+[OpenEdge ADE sources](https://github.com/consultingwerk/ADE-Sourcecode/tree/OpenEdge_12_8_LTS).
+Optional parameters:
+
+- `renames`: rename-file entries `T,old,new`, `F,table,old,new` or `S,old,new`, so renamed
+  objects are renamed instead of dropped and added.
+- `unique_index_mode`: `"inactive"` (default, as `DUMP_INC_INDEXMODE`) or `"active"` for new
+  unique indexes on existing tables.
+
+Fields whose data type (other than `integer` to `int64`) or extent changed are dropped and added
+again; such changes are classified as breaking. Area and multi-tenancy differences are reported
+in `warnings` and are not part of the delta.
+
 ## Relationships
 
 By default, add reviewed relationships to `schema-relations/<database>.json`, next to the project file. Set `schemaRelationsDirectory` in `openedge-project.json` to configure a different directory; relative paths are resolved from the project file. `OPENEDGE_SCHEMA_RELATIONS_DIR` takes precedence, so an MCP client can supply a workstation-specific directory. An endpoint inherits the document-level `database` unless it supplies its own `database`, which supports cross-database relationships.

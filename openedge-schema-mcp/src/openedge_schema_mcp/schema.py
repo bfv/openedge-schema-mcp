@@ -10,19 +10,68 @@ import os
 import re
 import tempfile
 
+from .df_parser import Property, Statement, parse_df_document, trailer_codepage
+
+
+@dataclass
+class Trigger:
+    """A table or field trigger (TABLE-TRIGGER / FIELD-TRIGGER)."""
+
+    event: str
+    override: bool = False
+    procedure: str | None = None
+    crc: str | None = None
+
 
 @dataclass
 class Field:
+    """A field as written by ``prodict/dump/_dmpdefs.p``."""
+
     name: str
     table: str
     data_type: str
+    description: str | None = None
     format: str | None = None
+    format_sa: str | None = None
     initial: str | None = None
+    initial_sa: str | None = None
     label: str | None = None
+    label_sa: str | None = None
+    column_label: str | None = None
+    column_label_sa: str | None = None
     help_text: str | None = None
+    help_sa: str | None = None
     validation_expression: str | None = None
     validation_message: str | None = None
+    validation_message_sa: str | None = None
+    view_as: str | None = None
+    can_read: str = "*"
+    can_write: str = "*"
+    position: int | None = None
+    max_width: int | None = None
+    extent: int = 0
+    decimals: int | None = None
+    length: int | None = None
+    order: int | None = None
     mandatory: bool = False
+    case_sensitive: bool = False
+    lob_area: str | None = None
+    lob_bytes: int | None = None
+    lob_size: str | None = None
+    clob_codepage: str | None = None
+    clob_collation: str | None = None
+    clob_type: int | None = None
+    triggers: list[Trigger] = field(default_factory=list)
+
+
+@dataclass
+class IndexField:
+    """One component of an index (INDEX-FIELD)."""
+
+    name: str
+    ascending: bool = True
+    abbreviated: bool = False
+    unsorted: bool = False
 
 
 @dataclass
@@ -32,6 +81,12 @@ class Index:
     fields: list[str] = field(default_factory=list)
     primary: bool = False
     unique: bool = False
+    active: bool = True
+    word: bool = False
+    area: str | None = None
+    description: str | None = None
+    is_local: bool = False
+    components: list[IndexField] = field(default_factory=list)
 
 
 @dataclass
@@ -39,9 +94,38 @@ class Table:
     name: str
     description: str | None = None
     dump_name: str | None = None
-    triggers: list[str] = field(default_factory=list)
+    triggers: list[Trigger] = field(default_factory=list)
     fields: list[Field] = field(default_factory=list)
     indexes: list[Index] = field(default_factory=list)
+    area: str | None = None
+    label: str | None = None
+    label_sa: str | None = None
+    validation_expression: str | None = None
+    validation_message: str | None = None
+    validation_message_sa: str | None = None
+    can_create: str = "*"
+    can_read: str = "*"
+    can_write: str = "*"
+    can_delete: str = "*"
+    can_dump: str = "*"
+    can_load: str = "*"
+    frozen: bool = False
+    hidden: bool = False
+    category: str | None = None
+    file_misc26: str | None = None
+    multitenant: bool = False
+    is_partitioned: bool = False
+    sql_table: bool = False
+
+    def field(self, field_name: str) -> Field | None:
+        return next((item for item in self.fields if item.name.casefold() == field_name.casefold()), None)
+
+    def index(self, index_name: str) -> Index | None:
+        return next((item for item in self.indexes if item.name.casefold() == index_name.casefold()), None)
+
+    @property
+    def primary_index(self) -> Index | None:
+        return next((item for item in self.indexes if item.primary), None)
 
 
 @dataclass
@@ -50,7 +134,9 @@ class Sequence:
     initial: str | None = None
     increment: str | None = None
     minimum: str | None = None
+    maximum: str | None = None
     cycle_on_limit: bool = False
+    multitenant: bool = False
 
 
 @dataclass(frozen=True)
@@ -76,13 +162,24 @@ class DatabaseSchema:
     tables: dict[str, Table] = field(default_factory=dict)
     sequences: list[Sequence] = field(default_factory=list)
     definitions: dict[tuple[str, ...], str] = field(default_factory=dict)
+    unparsed: dict[tuple[str, ...], list[str]] = field(default_factory=dict)
+    line_ending: str = "\n"
+    codepage: str | None = None
 
     def table(self, table_name: str) -> Table:
-        for name, table in self.tables.items():
-            if name.casefold() == table_name.casefold():
-                return table
-        raise ValueError(f"Table '{table_name}' was not found in database '{self.name}'.")
+        found = self.find_table(table_name)
+        if found is None:
+            raise ValueError(f"Table '{table_name}' was not found in database '{self.name}'.")
+        return found
 
+    def find_table(self, table_name: str) -> Table | None:
+        table = self.tables.get(table_name)
+        if table is not None:
+            return table
+        return next((item for name, item in self.tables.items() if name.casefold() == table_name.casefold()), None)
+
+    def sequence(self, sequence_name: str) -> Sequence | None:
+        return next((item for item in self.sequences if item.name.casefold() == sequence_name.casefold()), None)
 
 class SchemaCatalog:
     """Loads project database definitions and their exported schemas."""
@@ -458,59 +555,355 @@ def parse_df_contents(
 
 
 def _parse_df_text(database_name: str, schema_path: Path, text: str) -> DatabaseSchema:
-    blocks = re.split(r"\r?\n\s*\r?\n", text)
-    schema = DatabaseSchema(name=database_name, schema_file=schema_path)
-    for block in blocks:
-        if match := re.search(r'^ADD TABLE "([^"]+)"', block, re.MULTILINE):
-            table = Table(
-                name=match.group(1),
-                description=_quoted_property(block, "DESCRIPTION"),
-                dump_name=_quoted_property(block, "DUMP-NAME"),
-                triggers=re.findall(r'TABLE-TRIGGER "[^"]+"[^\n]*PROCEDURE "([^"]+)"', block),
-            )
-            schema.tables[table.name] = table
-            schema.definitions[("table", table.name)] = block.strip()
-        elif match := re.search(r'^ADD FIELD "([^"]+)" OF "([^"]+)" AS (\w+)', block, re.MULTILINE):
-            field_definition = Field(
-                name=match.group(1),
-                table=match.group(2),
-                data_type=match.group(3),
-                format=_quoted_property(block, "FORMAT"),
-                initial=_quoted_property(block, "INITIAL"),
-                label=_quoted_property(block, "LABEL"),
-                help_text=_quoted_property(block, "HELP"),
-                validation_expression=_quoted_property(block, "VALEXP"),
-                validation_message=_quoted_property(block, "VALMSG"),
-                mandatory=bool(re.search(r'\bMANDATORY\b', block)),
-            )
-            if field_definition.table in schema.tables:
-                schema.tables[field_definition.table].fields.append(field_definition)
-                schema.definitions[("field", field_definition.table, field_definition.name)] = block.strip()
-        elif match := re.search(r'^ADD INDEX "([^"]+)" ON "([^"]+)"', block, re.MULTILINE):
-            index = Index(
-                name=match.group(1),
-                table=match.group(2),
-                fields=re.findall(r'INDEX-FIELD "([^"]+)"', block),
-                primary=bool(re.search(r'\bPRIMARY\b', block)),
-                unique=bool(re.search(r'\bUNIQUE\b', block)),
-            )
-            if index.table in schema.tables:
-                schema.tables[index.table].indexes.append(index)
-                schema.definitions[("index", index.table, index.name)] = block.strip()
-        elif match := re.search(r'^ADD SEQUENCE "([^"]+)"', block, re.MULTILINE):
-            sequence_name = match.group(1)
-            schema.sequences.append(
-                Sequence(
-                    name=sequence_name,
-                    initial=_value_property(block, "INITIAL"),
-                    increment=_value_property(block, "INCREMENT"),
-                    minimum=_value_property(block, "MIN-VAL"),
-                    cycle_on_limit=bool(re.search(r'CYCLE-ON-LIMIT yes', block)),
-                )
-            )
-            schema.definitions[("sequence", sequence_name)] = block.strip()
+    document = parse_df_document(text)
+    schema = DatabaseSchema(
+        name=database_name,
+        schema_file=schema_path,
+        line_ending=document.line_ending,
+        codepage=document.trailer.get("cpstream"),
+    )
+    for statement in document.statements:
+        _apply_statement(schema, statement)
     return schema
 
+
+def _definition_key(kind: str, *names: str) -> tuple[str, ...]:
+    return (kind, *(name.casefold() for name in names))
+
+
+def _apply_statement(schema: DatabaseSchema, statement: Statement) -> None:
+    """Apply one statement to the model, following the loader's keyword handling."""
+    kind = statement.object_type
+    name = statement.name
+    if kind in {"DATABASE", "CONSTRAINT"} or name is None:
+        return
+    if kind == "SEQUENCE":
+        _apply_sequence_statement(schema, statement, name)
+        return
+    if kind == "TABLE":
+        _apply_table_statement(schema, statement, name)
+        return
+    table = schema.find_table(statement.owner or "")
+    if table is None:
+        return
+    if kind == "FIELD":
+        _apply_field_statement(schema, table, statement, name)
+    elif kind == "INDEX":
+        _apply_index_statement(schema, table, statement, name)
+
+
+def _apply_table_statement(schema: DatabaseSchema, statement: Statement, name: str) -> None:
+    existing = schema.find_table(name)
+    if statement.action == "DROP":
+        if existing is not None:
+            del schema.tables[existing.name]
+        return
+    if statement.action == "RENAME":
+        if existing is not None and statement.new_name:
+            del schema.tables[existing.name]
+            existing.name = statement.new_name
+            for item in existing.fields:
+                item.table = statement.new_name
+            for item in existing.indexes:
+                item.table = statement.new_name
+            schema.tables[existing.name] = existing
+        return
+    if statement.action == "ADD":
+        existing = Table(name=name)
+        schema.tables[name] = existing
+        schema.definitions[_definition_key("table", name)] = statement.source
+    elif existing is None:
+        return
+    unparsed: list[str] = []
+    for item in statement.properties:
+        if not _set_table_property(existing, item):
+            unparsed.append(_property_text(item))
+    if unparsed:
+        schema.unparsed.setdefault(_definition_key("table", existing.name), []).extend(unparsed)
+
+
+def _set_table_property(table: Table, item: Property) -> bool:
+    keyword, value = item.keyword, item.value
+    simple = {
+        "DESCRIPTION": "description",
+        "DESC": "description",
+        "DUMP-NAME": "dump_name",
+        "LABEL": "label",
+        "LABEL-SA": "label_sa",
+        "VALEXP": "validation_expression",
+        "VALMSG": "validation_message",
+        "VALMSG-SA": "validation_message_sa",
+        "CAN-CREATE": "can_create",
+        "CAN-INSERT": "can_create",
+        "CAN-READ": "can_read",
+        "CAN-SELECT": "can_read",
+        "CAN-WRITE": "can_write",
+        "CAN-UPDATE": "can_write",
+        "CAN-DELETE": "can_delete",
+        "CAN-DUMP": "can_dump",
+        "CAN-LOAD": "can_load",
+        "CATEGORY": "category",
+        "FILE-MISC26": "file_misc26",
+        "AREA": "area",
+    }
+    if keyword in simple:
+        if keyword == "VALEXP" and value is not None:
+            value = value.strip()
+        setattr(table, simple[keyword], value)
+    elif keyword in {"FROZEN", "HIDDEN"}:
+        setattr(table, keyword.casefold(), value == "yes")
+    elif keyword == "MULTITENANT":
+        table.multitenant = _optional_flag(value)
+    elif keyword == "IS-PARTITIONED":
+        table.is_partitioned = _optional_flag(value)
+    elif keyword == "NO-DEFAULT-AREA":
+        table.area = None
+    elif keyword == "TYPE":
+        table.sql_table = (value or "").upper() == "SQL"
+    elif keyword in {"TABLE-TRIGGER", "FILE-TRIGGER"}:
+        _set_trigger(table.triggers, item)
+    else:
+        return False
+    return True
+
+
+def _apply_field_statement(schema: DatabaseSchema, table: Table, statement: Statement, name: str) -> None:
+    existing = table.field(name)
+    if statement.action == "DROP":
+        if existing is not None:
+            table.fields.remove(existing)
+            for index in list(table.indexes):
+                if any(component.casefold() == existing.name.casefold() for component in index.fields):
+                    table.indexes.remove(index)
+        return
+    if statement.action == "RENAME":
+        if existing is not None and statement.new_name:
+            for index in table.indexes:
+                index.fields = [statement.new_name if item == existing.name else item for item in index.fields]
+                for component in index.components:
+                    if component.name == existing.name:
+                        component.name = statement.new_name
+            existing.name = statement.new_name
+        return
+    if statement.action == "ADD":
+        existing = Field(name=name, table=table.name, data_type="")
+        table.fields.append(existing)
+        schema.definitions[_definition_key("field", table.name, name)] = statement.source
+    elif existing is None:
+        return
+    unparsed: list[str] = []
+    for item in statement.properties:
+        if not _set_field_property(existing, item):
+            unparsed.append(_property_text(item))
+    if unparsed:
+        schema.unparsed.setdefault(_definition_key("field", table.name, existing.name), []).extend(unparsed)
+
+
+def _set_field_property(target: Field, item: Property) -> bool:
+    keyword, value = item.keyword, item.value
+    simple = {
+        "DESCRIPTION": "description",
+        "DESC": "description",
+        "FORMAT": "format",
+        "FORMAT-SA": "format_sa",
+        "INITIAL": "initial",
+        "DEFAULT": "initial",
+        "INITIAL-SA": "initial_sa",
+        "LABEL": "label",
+        "LABEL-SA": "label_sa",
+        "COLUMN-LABEL": "column_label",
+        "COLUMN-LABEL-SA": "column_label_sa",
+        "HELP": "help_text",
+        "HELP-SA": "help_sa",
+        "VALEXP": "validation_expression",
+        "VALMSG": "validation_message",
+        "VALMSG-SA": "validation_message_sa",
+        "VIEW-AS": "view_as",
+        "CAN-READ": "can_read",
+        "CAN-SELECT": "can_read",
+        "CAN-WRITE": "can_write",
+        "CAN-UPDATE": "can_write",
+        "LOB-AREA": "lob_area",
+        "LOB-SIZE": "lob_size",
+        "CLOB-CODEPAGE": "clob_codepage",
+        "CLOB-COLLATION": "clob_collation",
+    }
+    integers = {
+        "POSITION": "position",
+        "EXTENT": "extent",
+        "DECIMALS": "decimals",
+        "LENGTH": "length",
+        "SCALE": "length",
+        "ORDER": "order",
+        "CLOB-TYPE": "clob_type",
+    }
+    if keyword in {"AS", "TYPE"}:
+        data_type = value or ""
+        target.data_type = {"boolean": "logical", "dbkey": "recid"}.get(data_type.casefold(), data_type)
+    elif keyword in simple:
+        setattr(target, simple[keyword], value)
+    elif keyword in integers:
+        number = _integer(value)
+        setattr(target, integers[keyword], 0 if keyword == "EXTENT" and number is None else number)
+    elif keyword in {"MAX-WIDTH", "SQL-WIDTH"}:
+        target.max_width = _integer(value)
+    elif keyword == "LOB-BYTES":
+        target.lob_bytes = _integer(value)
+    elif keyword.startswith("MAND"):
+        target.mandatory = value == "yes"
+    elif keyword in {"NULL", "NULL-ALLOWED"} or keyword.startswith("NULL-A"):
+        target.mandatory = value == "no"
+    elif keyword.startswith("CASE-SENS"):
+        target.case_sensitive = value == "yes"
+    elif keyword == "FIELD-TRIGGER":
+        _set_trigger(target.triggers, item)
+    else:
+        return False
+    return True
+
+
+def _apply_index_statement(schema: DatabaseSchema, table: Table, statement: Statement, name: str) -> None:
+    existing = table.index(name)
+    if statement.action == "DROP":
+        if existing is not None:
+            table.indexes.remove(existing)
+        return
+    if statement.action == "RENAME":
+        if existing is not None and statement.new_name:
+            existing.name = statement.new_name
+        return
+    if statement.action == "UPDATE" and "PRIMARY" in statement.flags:
+        if existing is not None:
+            for index in table.indexes:
+                index.primary = index is existing
+        return
+    if statement.action == "UPDATE" and "INACTIVE" in statement.flags:
+        if existing is not None:
+            existing.active = False
+    if statement.action == "ADD":
+        existing = Index(name=name, table=table.name)
+        table.indexes.append(existing)
+        schema.definitions[_definition_key("index", table.name, name)] = statement.source
+        for flag in statement.flags:
+            _set_index_property(table, existing, Property(flag, "yes"))
+    elif existing is None:
+        return
+    unparsed: list[str] = []
+    for item in statement.properties:
+        if not _set_index_property(table, existing, item):
+            unparsed.append(_property_text(item))
+    if unparsed:
+        schema.unparsed.setdefault(_definition_key("index", table.name, existing.name), []).extend(unparsed)
+
+
+def _set_index_property(table: Table, index: Index, item: Property) -> bool:
+    keyword, value = item.keyword, item.value
+    if keyword == "UNIQUE":
+        index.unique = value == "yes"
+    elif keyword == "INACTIVE":
+        index.active = value == "no"
+    elif keyword == "PRIMARY":
+        for other in table.indexes:
+            other.primary = other is index
+    elif keyword == "WORD":
+        index.word = value == "yes"
+    elif keyword == "AREA":
+        index.area = value
+    elif keyword in {"DESCRIPTION", "DESC"}:
+        index.description = value
+    elif keyword == "IS-LOCAL":
+        index.is_local = _optional_flag(value)
+    elif keyword in {"INDEX-FIELD", "KEY-FIELD"}:
+        if not item.arguments or item.arguments[0].value is None:
+            return True
+        options = [argument.word for argument in item.arguments[1:]]
+        component = IndexField(
+            name=item.arguments[0].value,
+            ascending=not any(option.startswith("DESC") for option in options),
+            abbreviated=any(option.startswith("ABBR") for option in options),
+            unsorted=any(option.startswith("UNSO") for option in options),
+        )
+        index.components.append(component)
+        index.fields.append(component.name)
+    else:
+        return False
+    return True
+
+
+def _apply_sequence_statement(schema: DatabaseSchema, statement: Statement, name: str) -> None:
+    existing = schema.sequence(name)
+    if statement.action == "DROP":
+        if existing is not None:
+            schema.sequences.remove(existing)
+        return
+    if statement.action == "RENAME":
+        if existing is not None and statement.new_name:
+            existing.name = statement.new_name
+        return
+    if statement.action == "ADD":
+        existing = Sequence(name=name)
+        schema.sequences.append(existing)
+        schema.definitions[_definition_key("sequence", name)] = statement.source
+    elif existing is None:
+        return
+    for item in statement.properties:
+        keyword, value = item.keyword, item.value
+        if keyword == "INITIAL":
+            existing.initial = value
+        elif keyword == "INCREMENT":
+            existing.increment = value
+        elif keyword == "MIN-VAL":
+            existing.minimum = value
+        elif keyword == "MAX-VAL":
+            existing.maximum = value
+        elif keyword == "CYCLE-ON-LIMIT":
+            existing.cycle_on_limit = (value or "").casefold() == "yes"
+        elif keyword == "MULTITENANT":
+            existing.multitenant = _optional_flag(value)
+
+
+def _set_trigger(triggers: list[Trigger], item: Property) -> None:
+    arguments = item.arguments
+    if not arguments or arguments[0].value is None:
+        return
+    event = arguments[0].value
+    existing = next((trigger for trigger in triggers if trigger.event == event), None)
+    mode = arguments[1].word if len(arguments) > 1 else ""
+    if mode in {"DELETE", "DROP", "REMOVE"}:
+        if existing is not None:
+            triggers.remove(existing)
+        return
+    if existing is None:
+        existing = Trigger(event=event)
+        triggers.append(existing)
+    if mode in {"OVERRIDE", "NO-OVERRIDE"}:
+        existing.override = mode == "OVERRIDE"
+    for position in range(2, len(arguments) - 1):
+        word = arguments[position].word
+        if word == "PROCEDURE":
+            existing.procedure = arguments[position + 1].value
+        elif word == "CRC":
+            existing.crc = arguments[position + 1].value
+
+
+def _optional_flag(value: str | None) -> bool:
+    return value is None or value == "" or value.casefold() in {"yes", "true"}
+
+
+def _integer(value: str | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _property_text(item: Property) -> str:
+    keyword = ("NOT-" if item.negated else "") + item.keyword
+    if not item.arguments:
+        return keyword
+    return f"{keyword} {item.text}"
 
 def table_details(table: Table) -> dict[str, object]:
     return asdict(table)
@@ -551,22 +944,12 @@ def _same_relationship(first: Relationship, second: Relationship) -> bool:
     )
 
 
-def _quoted_property(block: str, property_name: str) -> str | None:
-    match = re.search(rf'\b{re.escape(property_name)} "(.*?)"', block, re.DOTALL)
-    return re.sub(r'\s+', ' ', match.group(1)).strip() if match else None
-
-
-def _value_property(block: str, property_name: str) -> str | None:
-    match = re.search(rf'\b{re.escape(property_name)}\s+([^\s]+)', block)
-    return match.group(1) if match else None
-
-
 def _read_df_text(schema_path: Path) -> str:
     return _decode_df_text(schema_path.read_bytes(), schema_path)
 
 
 def _decode_df_text(contents: bytes, schema_path: Path) -> str:
-    raw_encoding = _detect_df_encoding(contents)
+    raw_encoding = trailer_codepage(contents)
     if raw_encoding is None:
         source_encoding = "utf-8"
     else:
@@ -587,15 +970,6 @@ def _decode_df_text(contents: bytes, schema_path: Path) -> str:
         raise ValueError(
             f"Schema file could not be decoded with cpstream '{source_encoding}' (normalized as '{encoding}'): {schema_path}"
         ) from error
-
-
-def _detect_df_encoding(contents: bytes) -> bytes | None:
-    matches = list(
-        re.finditer(rb'(?i)cpstream\s*=\s*(?:"([^"\r\n]+)"|([^\s"\r\n]+))', contents)
-    )
-    if not matches:
-        return None
-    return (matches[-1].group(1) or matches[-1].group(2)).strip()
 
 
 def _normalize_df_encoding(encoding: str) -> str:

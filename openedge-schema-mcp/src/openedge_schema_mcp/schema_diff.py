@@ -1,28 +1,118 @@
-"""Compare exported OpenEdge schemas without connecting to a database."""
+"""Compare exported OpenEdge schemas without connecting to a database.
+
+Matching and the generated delta .df follow the OpenEdge incremental dump
+(``prodict/dump/_dmpincr.p`` with ``_dmputil.p`` in the ADE sources):
+
+* Tables, fields and sequences are matched by name (case-insensitively, as ABL
+  compares names). An object that only exists in the base schema is dropped,
+  unless a rename definition maps it to an object that only exists in the target.
+* A field whose data type or extent changed cannot be updated in place: it is
+  dropped (or first renamed out of the way when an index uses it) and added
+  again. Only ``integer`` to ``int64`` is changed in place.
+* Indexes are matched by their component lists, so an index with the same
+  components but another name is renamed. Changed indexes are re-created; the
+  old index is renamed to a temporary name first and dropped after the new
+  index and the new primary index exist, because OpenEdge cannot drop the last
+  or primary index of a table.
+* New unique indexes on existing tables are created ``INACTIVE`` unless
+  ``unique_index_mode`` is ``"active"`` (``DUMP_INC_INDEXMODE``); they then
+  need ``proutil -C idxbuild``.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import asdict
+from collections.abc import Iterable
+from dataclasses import dataclass, field as dataclass_field
 import re
 import subprocess
 from pathlib import Path, PureWindowsPath
-from typing import Any
 
-from .schema import DatabaseSchema, Field, Index, Table, parse_df, parse_df_contents
+from .df_parser import quote
+from .schema import (
+    DatabaseSchema,
+    Field,
+    Index,
+    Sequence,
+    Table,
+    Trigger,
+    parse_df,
+    parse_df_contents,
+)
 
 
 _FIELD_ATTRIBUTES = (
     "data_type",
+    "extent",
+    "decimals",
+    "length",
     "format",
+    "format_sa",
     "initial",
+    "initial_sa",
+    "label",
+    "label_sa",
+    "column_label",
+    "column_label_sa",
+    "help_text",
+    "help_sa",
     "validation_expression",
     "validation_message",
+    "validation_message_sa",
+    "view_as",
+    "description",
+    "can_read",
+    "can_write",
     "mandatory",
-    "label",
-    "help_text",
+    "case_sensitive",
+    "max_width",
+    "position",
+    "order",
+    "lob_area",
+    "lob_bytes",
+    "lob_size",
+    "clob_codepage",
+    "clob_collation",
+    "clob_type",
+    "triggers",
 )
-_SEQUENCE_ATTRIBUTES = ("initial", "increment", "minimum", "cycle_on_limit")
+_TABLE_ATTRIBUTES = (
+    "description",
+    "dump_name",
+    "label",
+    "label_sa",
+    "validation_expression",
+    "validation_message",
+    "validation_message_sa",
+    "can_create",
+    "can_read",
+    "can_write",
+    "can_delete",
+    "can_dump",
+    "can_load",
+    "frozen",
+    "hidden",
+    "category",
+    "area",
+    "multitenant",
+    "is_partitioned",
+    "triggers",
+)
+_SEQUENCE_ATTRIBUTES = ("initial", "increment", "minimum", "maximum", "cycle_on_limit")
+# Attributes the dump leaves out when they are unknown or blank; "" and ? are the same for them.
+_BLANK_IS_UNKNOWN = {
+    "description",
+    "format_sa",
+    "initial_sa",
+    "label_sa",
+    "column_label_sa",
+    "help_text",
+    "help_sa",
+    "validation_expression",
+    "validation_message",
+    "validation_message_sa",
+    "category",
+}
+_DEFAULT_INDEX_NAMES = {"default", "sql-default"}
 
 
 def compare_schema_versions(
@@ -33,12 +123,17 @@ def compare_schema_versions(
     schema_file: str | None = None,
     database: str | None = None,
     include_delta_df: bool = False,
+    renames: list[str] | None = None,
+    unique_index_mode: str = "inactive",
 ) -> dict[str, object]:
     """Compare two local schema files or one schema path across two Git refs."""
     file_mode = base_schema_file is not None or target_schema_file is not None
     git_mode = base_ref is not None or target_ref is not None or schema_file is not None
     if file_mode == git_mode:
         raise ValueError("Provide exactly one comparison mode: two schema files or two Git refs and schema_file.")
+    if unique_index_mode not in {"active", "inactive"}:
+        raise ValueError("unique_index_mode must be 'active' or 'inactive'.")
+    rename_definitions = parse_rename_definitions(renames or [])
 
     if file_mode:
         if not base_schema_file or not target_schema_file:
@@ -47,14 +142,10 @@ def compare_schema_versions(
         target_path = Path(target_schema_file).expanduser().resolve()
         _validate_df_path(base_schema_file)
         _validate_df_path(target_schema_file)
-        base = parse_df(database or target_path.stem, base_path)
-        target = parse_df(database or target_path.stem, target_path)
-        source = {
-            "mode": "files",
-            "base": str(base_path),
-            "target": str(target_path),
-        }
         database_name = database or target_path.stem
+        base = parse_df(database_name, base_path)
+        target = parse_df(database_name, target_path)
+        source = {"mode": "files", "base": str(base_path), "target": str(target_path)}
     else:
         if not base_ref or not target_ref or not schema_file:
             raise ValueError("Git comparison requires base_ref, target_ref, and schema_file.")
@@ -71,10 +162,1110 @@ def compare_schema_versions(
             "target": f"{target_ref}:{relative_path}",
         }
 
-    result = _diff_schemas(base, target, database_name, source)
+    plan = _IncrementalDump(base, target, rename_definitions, unique_index_mode == "inactive")
+    delta_df = plan.render()
+    result = _diff_result(plan, database_name, source)
     if include_delta_df:
-        result["delta_df"] = _render_delta_df(base, target, result)
+        result["delta_df"] = delta_df
     return result
+
+
+# --------------------------------------------------------------------------- renames
+
+
+@dataclass
+class RenameDefinitions:
+    """Rename hints in the format of the incremental dump rename file (DUMP_INC_RENAMEFILE)."""
+
+    tables: dict[str, str] = dataclass_field(default_factory=dict)
+    fields: dict[tuple[str, str], str] = dataclass_field(default_factory=dict)
+    sequences: dict[str, str] = dataclass_field(default_factory=dict)
+
+
+def parse_rename_definitions(lines: Iterable[str]) -> RenameDefinitions:
+    """Parse ``T,old,new``, ``F,table,old,new`` and ``S,old,new`` entries.
+
+    For a field, ``table`` is the table's name in the target schema.
+    """
+    definitions = RenameDefinitions()
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        entries = [entry.strip() for entry in line.split(",")]
+        kind = entries[0].upper()
+        if kind == "T" and len(entries) == 3:
+            definitions.tables[entries[1].casefold()] = entries[2]
+        elif kind == "F" and len(entries) == 4:
+            definitions.fields[(entries[1].casefold(), entries[2].casefold())] = entries[3]
+        elif kind == "S" and len(entries) == 3:
+            definitions.sequences[entries[1].casefold()] = entries[2]
+        else:
+            raise ValueError(
+                f"Invalid rename definition {raw_line!r}; use T,old,new or F,table,old,new or S,old,new."
+            )
+    return definitions
+
+
+# --------------------------------------------------------------------------- incremental dump
+
+
+@dataclass
+class _FieldMatch:
+    new_name: str
+    old_name: str | None
+
+
+@dataclass
+class _IndexEntry:
+    name: str
+    components: str
+    is_new: bool
+    old_name: str | None = None
+
+
+@dataclass
+class _FieldChange:
+    new: Field
+    old: Field
+    recreated: bool
+    renamed: bool
+
+
+@dataclass
+class _IndexChange:
+    name: str
+    old_name: str | None
+    new: Index | None
+    old: Index | None
+    kind: str  # added, removed, renamed, modified
+    recreated: bool = False
+
+
+@dataclass
+class _TableChange:
+    old: Table
+    new: Table
+    renamed: bool
+    added_fields: list[Field] = dataclass_field(default_factory=list)
+    removed_fields: list[Field] = dataclass_field(default_factory=list)
+    changed_fields: list[_FieldChange] = dataclass_field(default_factory=list)
+    indexes: list[_IndexChange] = dataclass_field(default_factory=list)
+    primary_changed: bool = False
+
+
+class _IncrementalDump:
+    """Match two schemas and write the statements of an incremental .df."""
+
+    def __init__(
+        self,
+        base: DatabaseSchema,
+        target: DatabaseSchema,
+        renames: RenameDefinitions,
+        unique_indexes_inactive: bool,
+    ) -> None:
+        self.base = base
+        self.target = target
+        self.renames = renames
+        self.unique_indexes_inactive = unique_indexes_inactive
+        self.lines: list[str] = []
+        self.warnings: list[str] = []
+        self.added_tables: list[Table] = []
+        self.removed_tables: list[Table] = []
+        self.table_changes: list[_TableChange] = []
+        self.added_sequences: list[Sequence] = []
+        self.removed_sequences: list[Sequence] = []
+        self.renamed_sequences: list[tuple[Sequence, Sequence]] = []
+        self.changed_sequences: list[tuple[Sequence, Sequence]] = []
+        self._temporary_number = 10000
+        self._run()
+
+    # -- output helpers -------------------------------------------------------
+
+    def _block(self, header: str, properties: Iterable[str] = ()) -> None:
+        self.lines.append(header)
+        self.lines.extend(f"  {line}" for line in properties)
+        self.lines.append("")
+
+    def render(self) -> str:
+        line_ending = self.target.line_ending
+        body = "".join(line + line_ending for line in self.lines)
+        body += "." + line_ending
+        offset = len(body.encode("utf-8"))
+        trailer = line_ending.join(["PSC", "cpstream=UTF-8", ".", f"{offset:010d}"]) + line_ending
+        return body + trailer
+
+    # -- main -----------------------------------------------------------------
+
+    def _run(self) -> None:
+        pairs = self._match_tables()
+        for table in self.removed_tables:
+            self.lines.append(f"DROP TABLE {quote(table.name)}")
+        if self.removed_tables:
+            self.lines.append("")
+        renamed = [(old, new) for old, new in pairs if old.name.casefold() != new.name.casefold()]
+        for old, new in renamed:
+            self.lines.append(f"RENAME TABLE {quote(old.name)} TO {quote(new.name)}")
+        if renamed:
+            self.lines.append("")
+        for table in self.added_tables:
+            self._dump_new_table(table)
+        for old, new in pairs:
+            self._dump_table_changes(old, new)
+        self._dump_sequences()
+
+    def _match_tables(self) -> list[tuple[Table, Table]]:
+        old_tables = sorted(self.base.tables.values(), key=lambda table: _sort_key(table.name))
+        new_tables = sorted(self.target.tables.values(), key=lambda table: _sort_key(table.name))
+        missing = [table for table in old_tables if self.target.find_table(table.name) is None]
+        new_only = [table for table in new_tables if self.base.find_table(table.name) is None]
+        matched_new: dict[str, Table] = {}
+        for table in list(missing):
+            target_name = self.renames.tables.get(table.name.casefold())
+            candidate = next(
+                (item for item in new_only if target_name and item.name.casefold() == target_name.casefold()),
+                None,
+            )
+            if candidate is not None and candidate.name.casefold() not in matched_new:
+                matched_new[candidate.name.casefold()] = table
+                missing.remove(table)
+        self.removed_tables = missing
+        self.added_tables = [table for table in new_only if table.name.casefold() not in matched_new]
+        pairs: list[tuple[Table, Table]] = []
+        for table in new_tables:
+            if table in self.added_tables:
+                continue
+            old = matched_new.get(table.name.casefold()) or self.base.table(table.name)
+            pairs.append((old, table))
+        return pairs
+
+    # -- new tables -------------------------------------------------------------
+
+    def _dump_new_table(self, table: Table) -> None:
+        """Dump a new table completely, like ``_dmpdefs.p`` does."""
+        self._source_block(("table", table.name))
+        for item in _by_position(table.fields):
+            self._source_block(("field", table.name, item.name))
+        primary = [index for index in table.indexes if index.primary]
+        others = sorted((index for index in table.indexes if not index.primary), key=lambda item: _sort_key(item.name))
+        for index in primary + others:
+            if index.name.casefold() == "sql-default":
+                continue
+            self._source_block(("index", table.name, index.name))
+
+    def _source_block(self, key: tuple[str, ...]) -> None:
+        definition = self.target.definitions[tuple([key[0], *(name.casefold() for name in key[1:])])]
+        self.lines.extend(definition.split("\n"))
+        self.lines.append("")
+
+    # -- altered tables ---------------------------------------------------------
+
+    def _dump_table_changes(self, old: Table, new: Table) -> None:
+        change = _TableChange(old=old, new=new, renamed=old.name.casefold() != new.name.casefold())
+        self.table_changes.append(change)
+        self._dump_table_properties(old, new)
+        if old.area is not None and new.area is not None and old.area != new.area:
+            self.warnings.append(
+                f'The AREA of table "{new.name}" changed from "{old.area}" to "{new.area}". The incremental '
+                'dump cannot change areas: use "proutil tablemove".'
+            )
+        if old.multitenant != new.multitenant or old.is_partitioned != new.is_partitioned:
+            self.warnings.append(
+                f'The multi-tenant or partitioning setting of table "{new.name}" changed; '
+                "the delta .df does not contain this change."
+            )
+
+        field_list, missing, critical = self._match_fields(change)
+        renamed_in_place: set[str] = set()
+        renames_written = False
+        for match in field_list:
+            if match.old_name is None or match.old_name.casefold() == match.new_name.casefold():
+                continue
+            new_field = new.field(match.new_name)
+            same_name_old = old.field(match.new_name)
+            if same_name_old is not None and new_field is not None and _is_critical(same_name_old, new_field):
+                continue
+            self.lines.append(
+                f"RENAME FIELD {quote(match.old_name)} OF {quote(new.name)} TO {quote(match.new_name)}"
+            )
+            renamed_in_place.add(match.old_name.casefold())
+            renames_written = True
+        if renames_written:
+            self.lines.append("")
+
+        dropped: list[tuple[str, str]] = []
+        readd_indexes: list[Index] = []
+        for match in field_list:
+            new_field = new.field(match.new_name)
+            assert new_field is not None
+            old_field = old.field(match.old_name) if match.old_name is not None else None
+            current_name = (
+                match.new_name
+                if old_field is not None and old_field.name.casefold() in renamed_in_place
+                else old_field.name if old_field is not None else match.new_name
+            )
+            to_int64 = False
+            recreate = False
+            if old_field is not None:
+                to_int64 = _is_int64_widening(old_field, new_field)
+                recreate = _is_critical(old_field, new_field)
+            if old_field is not None and recreate:
+                change.changed_fields.append(_FieldChange(new_field, old_field, True, match.old_name.casefold() != match.new_name.casefold()))
+                if any(_index_uses(index, old_field.name) for index in old.indexes):
+                    temporary = self._temporary_field_name(old_field.name, old, new, missing)
+                    self._block(f"RENAME FIELD {quote(current_name)} OF {quote(new.name)} TO {quote(temporary)}")
+                    missing.append(temporary)
+                else:
+                    dropped.append((new_field.name, old_field.name))
+                    self._block(f"DROP FIELD {quote(current_name)} OF {quote(new.name)}")
+                old_field = None
+            if old_field is not None and old_field.case_sensitive != new_field.case_sensitive:
+                index = next((item for item in old.indexes if _index_uses(item, old_field.name)), None)
+                if index is not None and new.index(index.name) is not None:
+                    self._block(f"DROP INDEX {quote(index.name)} ON {quote(new.name)}")
+                    readd_indexes.append(index)
+            if old_field is None:
+                if not any(item.new is new_field for item in change.changed_fields):
+                    change.added_fields.append(new_field)
+                self._block(
+                    f"ADD FIELD {quote(new_field.name)} OF {quote(new.name)} AS {new_field.data_type}",
+                    self._field_properties(None, new_field, new),
+                )
+                continue
+            properties = self._field_properties(old_field, new_field, new)
+            if properties or to_int64:
+                header = f"UPDATE FIELD {quote(new_field.name)} OF {quote(new.name)}"
+                if to_int64:
+                    header += f" AS {new_field.data_type}"
+                self._block(header, properties)
+            renamed = match.old_name.casefold() != match.new_name.casefold()
+            if properties or to_int64 or renamed:
+                change.changed_fields.append(_FieldChange(new_field, old_field, False, renamed))
+
+        for index in readd_indexes:
+            self._block(f"ADD INDEX {quote(index.name)} ON {quote(new.name)}", _index_properties(index, index.active))
+            if index.primary:
+                self._block(f"UPDATE PRIMARY INDEX {quote(index.name)} ON {quote(new.name)}")
+
+        self._dump_indexes(change, field_list, dropped, critical)
+
+        drops = [name for name in missing]
+        for name in drops:
+            self.lines.append(f"DROP FIELD {quote(name)} OF {quote(new.name)}")
+            removed = old.field(name)
+            if removed is not None:
+                change.removed_fields.append(removed)
+        if drops:
+            self.lines.append("")
+
+    def _dump_table_properties(self, old: Table, new: Table) -> None:
+        properties: list[str] = []
+        for attribute, keyword, ignore_case in (
+            ("can_read", "CAN-READ", False),
+            ("can_write", "CAN-WRITE", False),
+            ("can_create", "CAN-CREATE", False),
+            ("can_delete", "CAN-DELETE", False),
+            ("can_dump", "CAN-DUMP", False),
+            ("can_load", "CAN-LOAD", False),
+            ("description", "DESCRIPTION", True),
+            ("label", "LABEL", False),
+            ("label_sa", "LABEL-SA", False),
+            ("validation_expression", "VALEXP", False),
+            ("validation_message", "VALMSG", True),
+            ("validation_message_sa", "VALMSG-SA", False),
+            ("dump_name", "DUMP-NAME", False),
+            ("category", "CATEGORY", False),
+            ("file_misc26", "FILE-MISC26", False),
+        ):
+            if not _same(attribute, getattr(old, attribute), getattr(new, attribute), ignore_case):
+                properties.append(f"{keyword} {quote(getattr(new, attribute))}")
+        if old.hidden != new.hidden:
+            properties.append("HIDDEN" if new.hidden else "NOT-HIDDEN")
+        if new.frozen and not old.frozen:
+            properties.append("FROZEN")
+        triggers = _trigger_changes("TABLE-TRIGGER", old.triggers, new.triggers)
+        if properties:
+            self._block(f"UPDATE TABLE {quote(new.name)}", properties)
+        if triggers:
+            self._block(f"UPDATE TABLE {quote(new.name)}", triggers)
+
+    def _match_fields(self, change: _TableChange) -> tuple[list[_FieldMatch], list[str], list[str]]:
+        old, new = change.old, change.new
+        missing: list[tuple[str, bool]] = []
+        for old_field in _by_position(old.fields):
+            new_field = new.field(old_field.name)
+            if new_field is None:
+                missing.append((old_field.name, False))
+            elif _is_critical(old_field, new_field):
+                missing.append((old_field.name, True))
+        field_list = [
+            _FieldMatch(item.name, item.name if old.field(item.name) is not None else None)
+            for item in _by_position(new.fields)
+        ]
+        new_only = {match.new_name.casefold() for match in field_list if match.old_name is None}
+        remaining: list[str] = []
+        critical: list[str] = []
+        for name, is_critical in missing:
+            target = self.renames.fields.get((new.name.casefold(), name.casefold()))
+            if target is not None and target.casefold() in new_only:
+                match = next(
+                    (item for item in field_list if item.new_name.casefold() == target.casefold() and item.old_name is None),
+                    None,
+                )
+                if match is not None:
+                    match.old_name = name
+                    if is_critical:
+                        original = next(item for item in field_list if item.new_name.casefold() == name.casefold())
+                        original.old_name = None
+                continue
+            if is_critical:
+                critical.append(name)
+                continue
+            remaining.append(name)
+        return field_list, remaining, critical
+
+    def _field_properties(self, old: Field | None, new: Field, table: Table) -> list[str]:
+        """The property lines of an ADD FIELD (old is None) or UPDATE FIELD statement."""
+        adding = old is None
+        lines: list[str] = []
+
+        def text(attribute: str, keyword: str, skip_when_adding: str = "blank", ignore_case: bool = False, sa: bool = False) -> None:
+            value = getattr(new, attribute)
+            if adding:
+                if skip_when_adding == "blank" and (value is None or value == ""):
+                    return
+                if skip_when_adding == "unknown" and value is None:
+                    return
+                if skip_when_adding == "star" and value == "*":
+                    return
+                lines.append(f"{keyword} {quote(value)}")
+                return
+            previous = getattr(old, attribute)
+            if sa and {value, previous} <= {None, ""}:
+                return
+            if not _same(attribute, previous, value, ignore_case):
+                lines.append(f"{keyword} {quote(value)}")
+
+        def number(attribute: str, keyword: str, skip_when_adding: object = None) -> None:
+            value = getattr(new, attribute)
+            if adding:
+                if value is None or value == skip_when_adding:
+                    return
+            elif value == getattr(old, attribute):
+                return
+            lines.append(f"{keyword} {'?' if value is None else value}")
+
+        text("description", "DESCRIPTION")
+        text("format", "FORMAT", skip_when_adding="never")
+        text("format_sa", "FORMAT-SA", sa=True)
+        number("position", "POSITION")
+        text("initial", "INITIAL", skip_when_adding="never")
+        text("initial_sa", "INITIAL-SA", sa=True)
+        text("help_text", "HELP")
+        text("help_sa", "HELP-SA")
+        text("label", "LABEL", skip_when_adding="unknown")
+        text("label_sa", "LABEL-SA", sa=True)
+        text("column_label", "COLUMN-LABEL", skip_when_adding="unknown")
+        text("column_label_sa", "COLUMN-LABEL-SA", sa=True)
+        text("can_read", "CAN-READ", skip_when_adding="star")
+        text("can_write", "CAN-WRITE", skip_when_adding="star")
+        text("validation_expression", "VALEXP")
+        text("validation_message", "VALMSG", ignore_case=True)
+        text("validation_message_sa", "VALMSG-SA")
+        text("view_as", "VIEW-AS", skip_when_adding="unknown")
+        number("extent", "EXTENT", skip_when_adding=0)
+        if new.data_type.casefold() in {"decimal", "dec"}:
+            number("decimals", "DECIMALS")
+        else:
+            number("length", "LENGTH")
+        number("order", "ORDER")
+        if adding:
+            if new.mandatory:
+                lines.append("MANDATORY")
+            if new.case_sensitive:
+                lines.append("CASE-SENSITIVE")
+        else:
+            if new.mandatory != old.mandatory:
+                lines.append("MANDATORY" if new.mandatory else "NULL-ALLOWED")
+            if new.case_sensitive != old.case_sensitive:
+                lines.append("CASE-SENSITIVE" if new.case_sensitive else "NOT-CASE-SENSITIVE")
+        if new.data_type.casefold() in {"blob", "clob"}:
+            if adding:
+                if new.lob_area is not None:
+                    lines.append(f"LOB-AREA {quote(new.lob_area)}")
+                number("lob_bytes", "LOB-BYTES")
+                if new.lob_size is not None:
+                    lines.append(f"LOB-SIZE {new.lob_size}")
+                if new.data_type.casefold() == "clob":
+                    for attribute, keyword in (("clob_codepage", "CLOB-CODEPAGE"), ("clob_collation", "CLOB-COLLATION")):
+                        if getattr(new, attribute) is not None:
+                            lines.append(f"{keyword} {quote(getattr(new, attribute))}")
+                    number("clob_type", "CLOB-TYPE")
+            else:
+                number("lob_bytes", "LOB-BYTES")
+                if new.lob_size != old.lob_size:
+                    lines.append(f"LOB-SIZE {new.lob_size if new.lob_size is not None else '?'}")
+                if new.data_type.casefold() == "clob" and new.clob_type != old.clob_type:
+                    lines.append(f"CLOB-TYPE {new.clob_type if new.clob_type is not None else '?'}")
+                    if new.clob_type == 1 and old.clob_type == 2:
+                        self.warnings.append(
+                            f'CLOB-TYPE of "{table.name}.{new.name}" changes from 2 to 1; this only loads when '
+                            "the column codepage equals the database codepage."
+                        )
+                if new.lob_area != old.lob_area:
+                    self.warnings.append(
+                        f'LOB field "{table.name}.{new.name}" is in area "{new.lob_area}" in the target but '
+                        f'in "{old.lob_area}" in the base; the delta .df does not move LOB data.'
+                    )
+        else:
+            number("max_width", "MAX-WIDTH")
+        lines.extend(_trigger_changes("FIELD-TRIGGER", old.triggers if old else [], new.triggers))
+        if adding:
+            lines.extend(self.target.unparsed.get(("field", table.name.casefold(), new.name.casefold()), []))
+        return lines
+
+    def _temporary_field_name(self, name: str, old: Table, new: Table, missing: list[str]) -> str:
+        taken = {item.name.casefold() for item in old.fields} | {item.name.casefold() for item in new.fields}
+        taken |= {item.casefold() for item in missing}
+        for number in range(1, 100):
+            candidate = f"Z_{name[:28]}{number:02d}"
+            if candidate.casefold() not in taken:
+                return candidate
+        raise ValueError(f'Could not find a temporary name for field "{name}".')
+
+    # -- indexes ----------------------------------------------------------------
+
+    def _dump_indexes(
+        self,
+        change: _TableChange,
+        field_list: list[_FieldMatch],
+        dropped: list[tuple[str, str]],
+        critical: list[str],
+    ) -> None:
+        old, new = change.old, change.new
+        old_names = {match.old_name.casefold(): match.old_name for match in field_list if match.old_name}
+        new_to_old = {match.new_name.casefold(): match.old_name for match in field_list}
+        dropped_names = {name.casefold() for pair in dropped for name in pair}
+
+        old_entries: list[_IndexEntry] = []
+        primary_old = ""
+        for index in old.indexes:
+            if index.name.casefold() in _DEFAULT_INDEX_NAMES:
+                continue
+            components = _index_components(
+                index, old, lambda name: old_names.get(name.casefold(), "*")
+            )
+            old_entries.append(_IndexEntry(index.name, components, False))
+            if index.primary:
+                primary_old = components
+        new_entries: list[_IndexEntry] = []
+        primary_new = ""
+        for index in new.indexes:
+            if index.name.casefold() in _DEFAULT_INDEX_NAMES:
+                continue
+            components = _index_components(
+                index, new, lambda name: new_to_old.get(name.casefold()) or name
+            )
+            new_entries.append(_IndexEntry(index.name, components, True))
+            if index.primary:
+                primary_new = components
+
+        temporary_drops: list[str] = []
+        original_names: dict[str, str] = {}
+        for entry in new_entries:
+            alternative = next((item for item in old_entries if item.name.casefold() == entry.name.casefold()), None)
+            if alternative is None or alternative.components == entry.components:
+                continue
+            if _only_int64_widening(alternative.components, entry.components):
+                if primary_new == entry.components and primary_old == alternative.components:
+                    primary_new = primary_old
+                old_entries.remove(alternative)
+                entry.old_name = alternative.name
+                continue
+            temporary = self._resolve_index_conflict(entry.name, old_entries, new.name, original_names)
+            if temporary:
+                temporary_drops.append(temporary)
+
+        # Unchanged or renamed: same component list.
+        for entry in new_entries:
+            if entry.old_name is not None:
+                continue
+            alternative = next((item for item in old_entries if item.components == entry.components), None)
+            if alternative is None:
+                continue
+            entry.old_name = original_names.get(alternative.name, alternative.name)
+            entry_current = alternative.name
+            old_entries.remove(alternative)
+            if entry_current in temporary_drops:
+                # Renamed out of the way earlier but still needed: it is renamed again, not dropped.
+                temporary_drops.remove(entry_current)
+            new_index = new.index(entry.name)
+            old_index = old.index(entry.old_name)
+            assert new_index is not None and old_index is not None
+            if old_index.area is not None and new_index.area is not None and old_index.area != new_index.area:
+                self.warnings.append(
+                    f'Index "{new.name}.{new_index.name}" is in area "{new_index.area}" in the target but in '
+                    f'"{old_index.area}" in the base. The incremental dump cannot change areas: '
+                    'use "proutil idxmove".'
+                )
+            if entry_current.casefold() != entry.name.casefold():
+                self._resolve_index_conflict(entry.name, old_entries, new.name, original_names)
+                self._block(f"RENAME INDEX {quote(entry_current)} TO {quote(entry.name)} ON {quote(new.name)}")
+                change.indexes.append(_IndexChange(entry.name, entry.old_name, new_index, old_index, "renamed"))
+            self._index_state_update(old_index, new_index, new.name, change)
+
+        # New indexes.
+        added = [entry for entry in new_entries if entry.old_name is None]
+        activate_unique = not self.unique_indexes_inactive
+        if not activate_unique and any(
+            (index.unique and index.active and not index.primary)
+            for index in (new.index(entry.name) for entry in added)
+            if index is not None
+        ):
+            self.warnings.append(
+                f'Table "{new.name}": new unique indexes are created INACTIVE. Run "proutil -C idxbuild" '
+                "after loading the .df to activate them."
+            )
+        for entry in added:
+            index = new.index(entry.name)
+            assert index is not None
+            if not any(component.casefold() in dropped_names for component in index.fields):
+                self._resolve_index_conflict(entry.name, old_entries, new.name, original_names)
+            # A new primary index is kept active: OpenEdge cannot make an inactive index primary.
+            active = index.active and (activate_unique or not index.unique or index.primary)
+            self._block(f"ADD INDEX {quote(index.name)} ON {quote(new.name)}", _index_properties(index, active))
+            previous = old.index(entry.name)
+            change.indexes.append(
+                _IndexChange(
+                    entry.name,
+                    None,
+                    index,
+                    previous,
+                    "modified" if previous is not None else "added",
+                    recreated=previous is not None,
+                )
+            )
+
+        new_primary = new.primary_index
+        if new_primary is not None and primary_new != primary_old:
+            self._block(f"UPDATE PRIMARY INDEX {quote(new_primary.name)} ON {quote(new.name)}")
+            change.primary_changed = True
+
+        dropped_any = False
+        for entry in old_entries:
+            if entry.name in temporary_drops:
+                temporary_drops.remove(entry.name)
+            original = original_names.get(entry.name, entry.name)
+            old_index = old.index(original)
+            if old_index is not None and any(component.casefold() in dropped_names for component in old_index.fields):
+                continue
+            if not any(item.name == original and item.kind == "modified" for item in change.indexes):
+                change.indexes.append(_IndexChange(original, original, None, old_index, "removed"))
+            self.lines.append(f"DROP INDEX {quote(entry.name)} ON {quote(new.name)}")
+            dropped_any = True
+        if dropped_any:
+            self.lines.append("")
+        for temporary in temporary_drops:
+            self.lines.append(f"DROP INDEX {quote(temporary)} ON {quote(new.name)}")
+        if temporary_drops:
+            self.lines.append("")
+
+    def _index_state_update(self, old: Index, new: Index, table_name: str, change: _TableChange) -> None:
+        description_changed = (old.description or "") != (new.description or "")
+        if not new.active and old.active:
+            self.lines.append(f"UPDATE INACTIVE INDEX {quote(new.name)} OF {quote(table_name)}")
+            if description_changed:
+                self.lines.append(f"  DESCRIPTION {quote(new.description)}")
+            self.lines.append("")
+        elif description_changed:
+            self._block(f"UPDATE INDEX {quote(new.name)} OF {quote(table_name)}", [f"DESCRIPTION {quote(new.description)}"])
+        if (not new.active and old.active) or description_changed:
+            if not any(item.name == new.name for item in change.indexes):
+                change.indexes.append(_IndexChange(new.name, old.name, new, old, "modified"))
+
+    def _resolve_index_conflict(
+        self, name: str, old_entries: list[_IndexEntry], table_name: str, original_names: dict[str, str]
+    ) -> str | None:
+        """Rename an index that is about to be dropped when its name is needed (Check_Index_Conflict)."""
+        conflicting = next((item for item in old_entries if item.name.casefold() == name.casefold()), None)
+        if conflicting is None:
+            return None
+        self._temporary_number += 1
+        temporary = f"temp-{self._temporary_number}"
+        self._block(f"RENAME INDEX {quote(conflicting.name)} TO {quote(temporary)} ON {quote(table_name)}")
+        original_names[temporary] = original_names.get(conflicting.name, conflicting.name)
+        conflicting.name = temporary
+        return temporary
+
+    # -- sequences ----------------------------------------------------------------
+
+    def _dump_sequences(self) -> None:
+        old_sequences = [item for item in self.base.sequences if not item.name.startswith("$")]
+        new_sequences = [item for item in self.target.sequences if not item.name.startswith("$")]
+        missing = [item for item in old_sequences if self.target.sequence(item.name) is None]
+        new_only = {item.name.casefold(): item for item in new_sequences if self.base.sequence(item.name) is None}
+        renamed_to: dict[str, Sequence] = {}
+        for sequence in list(missing):
+            target_name = self.renames.sequences.get(sequence.name.casefold())
+            if target_name and target_name.casefold() in new_only and target_name.casefold() not in renamed_to:
+                renamed_to[target_name.casefold()] = sequence
+                missing.remove(sequence)
+        self.removed_sequences = missing
+        for sequence in missing:
+            self.lines.append(f"DROP SEQUENCE {quote(sequence.name)}")
+        if missing:
+            self.lines.append("")
+        for new_name, sequence in renamed_to.items():
+            self.lines.append(f"RENAME SEQUENCE {quote(sequence.name)} TO {quote(new_only[new_name].name)}")
+            self.renamed_sequences.append((sequence, new_only[new_name]))
+        if renamed_to:
+            self.lines.append("")
+        for sequence in new_sequences:
+            previous = renamed_to.get(sequence.name.casefold()) or self.base.sequence(sequence.name)
+            if previous is None:
+                self.added_sequences.append(sequence)
+                lines = []
+                if sequence.multitenant:
+                    lines.append("MULTITENANT yes")
+                lines.extend(
+                    [
+                        f"INITIAL {_value(sequence.initial)}",
+                        f"INCREMENT {_value(sequence.increment)}",
+                        f"CYCLE-ON-LIMIT {'yes' if sequence.cycle_on_limit else 'no'}",
+                    ]
+                )
+                if sequence.minimum is not None:
+                    lines.append(f"MIN-VAL {sequence.minimum}")
+                if sequence.maximum is not None:
+                    lines.append(f"MAX-VAL {sequence.maximum}")
+                self._block(f"ADD SEQUENCE {quote(sequence.name)}", lines)
+                continue
+            if previous.multitenant != sequence.multitenant:
+                self.warnings.append(f'The multi-tenant setting of sequence "{sequence.name}" differs; it is not changed.')
+            lines = []
+            if previous.initial != sequence.initial:
+                lines.append(f"INITIAL {_value(sequence.initial)}")
+            if previous.increment != sequence.increment:
+                lines.append(f"INCREMENT {_value(sequence.increment)}")
+            if previous.cycle_on_limit != sequence.cycle_on_limit:
+                lines.append(f"CYCLE-ON-LIMIT {'yes' if sequence.cycle_on_limit else 'no'}")
+            if previous.minimum != sequence.minimum:
+                lines.append(f"MIN-VAL {_value(sequence.minimum)}")
+            if previous.maximum != sequence.maximum:
+                lines.append(f"MAX-VAL {_value(sequence.maximum)}")
+            if lines:
+                self._block(f"UPDATE SEQUENCE {quote(sequence.name)}", lines)
+                self.changed_sequences.append((previous, sequence))
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def _by_position(fields: list[Field]) -> list[Field]:
+    return [
+        item
+        for _, item in sorted(
+            enumerate(fields),
+            key=lambda pair: (pair[1].position if pair[1].position is not None else 10**9, pair[0]),
+        )
+    ]
+
+
+def _is_int64_widening(old: Field, new: Field) -> bool:
+    return old.data_type.casefold() in {"integer", "int"} and new.data_type.casefold() == "int64"
+
+
+def _is_critical(old: Field, new: Field) -> bool:
+    """A change that requires the field to be dropped and added again."""
+    if old.extent != new.extent:
+        return True
+    if old.data_type.casefold() != new.data_type.casefold():
+        return not _is_int64_widening(old, new)
+    if new.data_type.casefold() == "clob":
+        return old.clob_codepage != new.clob_codepage or old.clob_collation != new.clob_collation
+    return False
+
+
+def _index_uses(index: Index, field_name: str) -> bool:
+    return any(component.casefold() == field_name.casefold() for component in index.fields)
+
+
+def _index_components(index: Index, table: Table, field_name: object) -> str:
+    """The component signature used to match indexes (unique/word flags, types, order, fields)."""
+    parts = [("u" if index.unique else "a") + ("w" if index.word else "f")]
+    for component in index.components:
+        definition = table.field(component.name)
+        data_type = definition.data_type.casefold() if definition is not None else "?"
+        parts.append(data_type)
+        parts.append(
+            ("+" if component.ascending else "-")
+            + ("y" if component.abbreviated else "n")
+            + str(field_name(component.name))  # type: ignore[operator]
+        )
+    return ",".join(parts)
+
+
+def _only_int64_widening(old: str, new: str) -> bool:
+    old_parts = old.split(",")
+    new_parts = new.split(",")
+    if len(old_parts) != len(new_parts) or old_parts[0] != new_parts[0]:
+        return False
+    widened = 0
+    for position in range(1, len(old_parts), 2):
+        if old_parts[position + 1] != new_parts[position + 1]:
+            return False
+        if old_parts[position] != new_parts[position]:
+            if old_parts[position] in {"integer", "int"} and new_parts[position] == "int64":
+                widened += 1
+            else:
+                return False
+    return widened > 0
+
+
+def _index_properties(index: Index, active: bool) -> list[str]:
+    lines: list[str] = []
+    if index.area is not None:
+        lines.append(f"AREA {quote(index.area)}")
+    if index.unique:
+        lines.append("UNIQUE")
+    if not active:
+        lines.append("INACTIVE")
+    if index.word:
+        lines.append("WORD")
+    if index.description:
+        lines.append(f"DESCRIPTION {quote(index.description)}")
+    for component in index.components:
+        line = f"INDEX-FIELD {quote(component.name)} {'ASCENDING' if component.ascending else 'DESCENDING'}"
+        if component.abbreviated:
+            line += " ABBREVIATED"
+        if component.unsorted:
+            line += " UNSORTED"
+        lines.append(line)
+    return lines
+
+
+def _trigger_changes(keyword: str, old: list[Trigger], new: list[Trigger]) -> list[str]:
+    lines: list[str] = []
+    for trigger in sorted(old, key=lambda item: item.event):
+        if not any(item.event == trigger.event for item in new):
+            lines.append(f"{keyword} {quote(trigger.event)} DELETE")
+    for trigger in sorted(new, key=lambda item: item.event):
+        previous = next((item for item in old if item.event == trigger.event), None)
+        if previous == trigger:
+            continue
+        lines.append(
+            f"{keyword} {quote(trigger.event)} {'OVERRIDE' if trigger.override else 'NO-OVERRIDE'} "
+            f"PROCEDURE {quote(trigger.procedure)} CRC {quote(trigger.crc if trigger.crc is not None else '?')}"
+        )
+    return lines
+
+
+def _same(attribute: str, old: object, new: object, ignore_case: bool = False) -> bool:
+    if attribute in _BLANK_IS_UNKNOWN:
+        old = old or None
+        new = new or None
+    if ignore_case and isinstance(old, str) and isinstance(new, str):
+        return old.casefold() == new.casefold()
+    return old == new
+
+
+def _value(value: str | None) -> str:
+    return "?" if value is None else value
+
+
+def _sort_key(name: str) -> tuple[str, str]:
+    return name.casefold(), name
+
+
+# --------------------------------------------------------------------------- JSON result
+
+
+def _diff_result(plan: _IncrementalDump, database: str, source: dict[str, str]) -> dict[str, object]:
+    summary = {"additive_changes": 0, "potential_data_migrations": 0, "breaking_changes": 0}
+
+    def count(classification: str) -> None:
+        key = {
+            "additive": "additive_changes",
+            "potential_data_migration": "potential_data_migrations",
+            "breaking": "breaking_changes",
+        }[classification]
+        summary[key] += 1
+
+    for _ in plan.added_tables:
+        count("additive")
+    for _ in plan.removed_tables:
+        count("breaking")
+    modified_tables: list[dict[str, object]] = []
+    renamed_tables: list[dict[str, str]] = []
+    for change in plan.table_changes:
+        if change.renamed:
+            renamed_tables.append({"from": change.old.name, "to": change.new.name})
+            count("breaking")
+        entry = _table_change_result(change, count)
+        if entry is not None:
+            modified_tables.append(entry)
+
+    for _ in plan.added_sequences:
+        count("additive")
+    for _ in plan.removed_sequences:
+        count("breaking")
+    for _ in plan.renamed_sequences:
+        count("breaking")
+    sequence_changes = []
+    for old, new in plan.changed_sequences:
+        sequence_changes.append(
+            {
+                "name": new.name,
+                "changes": _attribute_changes(old, new, _SEQUENCE_ATTRIBUTES),
+                "classification": "potential_data_migration",
+                "reason": "Changing sequence settings can alter generated values.",
+            }
+        )
+        count("potential_data_migration")
+
+    tables: dict[str, object] = {
+        "added": [table.name for table in plan.added_tables],
+        "removed": [table.name for table in plan.removed_tables],
+        "renamed": renamed_tables,
+        "modified": modified_tables,
+        "added_classification": "additive",
+    }
+    if plan.removed_tables:
+        tables["removed_classification"] = "breaking"
+        tables["removed_reason"] = "Removing a table can break consumers of its schema and discards its data."
+    if renamed_tables:
+        tables["renamed_classification"] = "breaking"
+        tables["renamed_reason"] = "Renaming a table keeps its data but breaks code that uses the old name."
+    return {
+        "database": database,
+        "source": source,
+        "tables": tables,
+        "sequences": {
+            "added": [item.name for item in plan.added_sequences],
+            "removed": [item.name for item in plan.removed_sequences],
+            "renamed": [{"from": old.name, "to": new.name} for old, new in plan.renamed_sequences],
+            "modified": sequence_changes,
+            "added_classification": "additive",
+            "removed_classification": "breaking",
+            "removed_reason": "Removing a sequence can break code that requests its values.",
+        },
+        "summary": summary,
+        "warnings": plan.warnings,
+    }
+
+
+def _table_change_result(change: _TableChange, count) -> dict[str, object] | None:
+    added_fields = sorted(change.added_fields, key=lambda item: _sort_key(item.name))
+    removed_fields = sorted(change.removed_fields, key=lambda item: _sort_key(item.name))
+    for item in added_fields:
+        count("potential_data_migration" if item.mandatory else "additive")
+    for _ in removed_fields:
+        count("breaking")
+
+    modified_fields: list[dict[str, object]] = []
+    renamed_fields: list[dict[str, str]] = []
+    for field_change in sorted(change.changed_fields, key=lambda item: _sort_key(item.new.name)):
+        if field_change.renamed:
+            renamed_fields.append({"from": field_change.old.name, "to": field_change.new.name})
+            count("breaking")
+        changes = _attribute_changes(field_change.old, field_change.new, _FIELD_ATTRIBUTES)
+        if not changes:
+            continue
+        classification, reason = _classify_field(field_change, changes)
+        count(classification)
+        entry: dict[str, object] = {
+            "name": field_change.new.name,
+            "changes": changes,
+            "classification": classification,
+            "reason": reason,
+        }
+        if field_change.recreated:
+            entry["recreated"] = True
+        modified_fields.append(entry)
+
+    index_result, has_index_changes = _index_result(change, count)
+    table_changes = _attribute_changes(change.old, change.new, _TABLE_ATTRIBUTES)
+    if not (added_fields or removed_fields or modified_fields or renamed_fields or has_index_changes or table_changes or change.renamed):
+        return None
+    fields_result: dict[str, object] = {
+        "added": [item.name for item in added_fields],
+        "removed": [item.name for item in removed_fields],
+        "renamed": renamed_fields,
+        "modified": modified_fields,
+        "added_details": [
+            {
+                "name": item.name,
+                "classification": "potential_data_migration" if item.mandatory else "additive",
+                **(
+                    {"reason": "Adding a mandatory field can fail for existing rows without a value."}
+                    if item.mandatory
+                    else {}
+                ),
+            }
+            for item in added_fields
+        ],
+    }
+    if removed_fields:
+        fields_result["removed_classification"] = "breaking"
+        fields_result["removed_reason"] = "Removing a field can break consumers and discard stored data."
+    if renamed_fields:
+        fields_result["renamed_classification"] = "breaking"
+        fields_result["renamed_reason"] = "Renaming a field keeps its data but breaks code that uses the old name."
+    result: dict[str, object] = {"name": change.new.name, "fields": fields_result, "indexes": index_result}
+    if change.renamed:
+        result["renamed_from"] = change.old.name
+    if table_changes:
+        result["changes"] = table_changes
+        result["classification"] = "potential_data_migration"
+        result["reason"] = "Changing table metadata, permissions or triggers may alter schema behavior."
+        count("potential_data_migration")
+    return result
+
+
+def _classify_field(change: _FieldChange, changes: dict[str, dict[str, object]]) -> tuple[str, str]:
+    old, new = change.old, change.new
+    if change.recreated:
+        return (
+            "breaking",
+            "The data type or extent changed: the incremental .df drops the field and adds it again, "
+            "so the existing values of this field are lost.",
+        )
+    if "data_type" in changes:
+        return (
+            "potential_data_migration",
+            "Widening integer to int64 is done in place; existing values are kept.",
+        )
+    if _character_length_reduced(old, new):
+        return (
+            "potential_data_migration",
+            "Reducing a character field format length does not truncate stored data "
+            "(OpenEdge stores variable length), but can truncate display or input.",
+        )
+    if "decimals" in changes and (new.decimals or 0) < (old.decimals or 0):
+        return ("potential_data_migration", "Reducing DECIMALS rounds values that are stored from now on.")
+    if changes.get("mandatory") == {"from": False, "to": True}:
+        return ("potential_data_migration", "Making a field mandatory can fail when existing rows have no value.")
+    if "mandatory" in changes:
+        return ("potential_data_migration", "Changing whether a field is mandatory can affect existing rows.")
+    changed_attribute = next(iter(changes))
+    return (
+        "potential_data_migration",
+        f"Changing field {changed_attribute.replace('_', ' ')} may require data or application updates.",
+    )
+
+
+def _index_result(change: _TableChange, count) -> tuple[dict[str, object], bool]:
+    added = sorted((item for item in change.indexes if item.kind == "added"), key=lambda item: _sort_key(item.name))
+    removed = sorted((item for item in change.indexes if item.kind == "removed"), key=lambda item: _sort_key(item.name))
+    renamed = sorted((item for item in change.indexes if item.kind == "renamed"), key=lambda item: _sort_key(item.name))
+    modified = sorted((item for item in change.indexes if item.kind == "modified"), key=lambda item: _sort_key(item.name))
+
+    def is_key(index: Index | None) -> bool:
+        return index is not None and (index.primary or index.unique)
+
+    added_details = []
+    for item in added:
+        key = is_key(item.new)
+        count("breaking" if key else "additive")
+        detail: dict[str, object] = {"name": item.name, "classification": "breaking" if key else "additive"}
+        if key:
+            detail["reason"] = "Adding a primary or unique index can constrain or invalidate existing data."
+        added_details.append(detail)
+    for _ in removed:
+        count("breaking")
+    renamed_result = []
+    for item in renamed:
+        count("potential_data_migration")
+        renamed_result.append({"from": item.old_name, "to": item.name})
+    modified_result = []
+    for item in modified:
+        key = is_key(item.old) or is_key(item.new)
+        changes = _index_changes(item.old, item.new, change.old, change.new)
+        classification = "breaking" if key and item.recreated else "potential_data_migration"
+        count(classification)
+        modified_result.append(
+            {
+                "name": item.name,
+                "recreated": item.recreated,
+                "changes": changes,
+                "classification": classification,
+                "reason": (
+                    "Changing a primary or unique index can invalidate keys or dependent data."
+                    if classification == "breaking"
+                    else "Changing an index definition can affect validation and query behavior."
+                ),
+            }
+        )
+    result: dict[str, object] = {
+        "added": [item.name for item in added],
+        "removed": [item.name for item in removed],
+        "renamed": renamed_result,
+        "modified": modified_result,
+        "added_details": added_details,
+        "removed_classification": "breaking",
+        "removed_reason": "Removing an index can break consumers or remove a key constraint.",
+        "primary_changed": change.primary_changed,
+        "primary_or_unique": {
+            "added": [item.name for item in added if is_key(item.new)],
+            "removed": [item.name for item in removed if is_key(item.old)],
+            "modified": [item["name"] for item in modified_result if item["classification"] == "breaking"],
+        },
+    }
+    return result, bool(added or removed or renamed or modified or change.primary_changed)
+
+
+def _index_changes(
+    old: Index | None, new: Index | None, old_table: Table, new_table: Table
+) -> dict[str, dict[str, object]]:
+    if old is None or new is None:
+        return {}
+    changes: dict[str, dict[str, object]] = {}
+    for attribute in ("unique", "primary", "active", "word", "description"):
+        if getattr(old, attribute) != getattr(new, attribute):
+            changes[attribute] = {"from": getattr(old, attribute), "to": getattr(new, attribute)}
+    old_components = [_component_text(item, old_table) for item in old.components]
+    new_components = [_component_text(item, new_table) for item in new.components]
+    if old_components != new_components:
+        changes["fields"] = {"from": old_components, "to": new_components}
+    return changes
+
+
+def _component_text(component, table: Table) -> str:
+    definition = table.field(component.name)
+    data_type = definition.data_type if definition is not None else "?"
+    text = f"{component.name} ({data_type})" + ("" if component.ascending else " DESCENDING")
+    if component.abbreviated:
+        text += " ABBREVIATED"
+    return text
+
+
+def _attribute_changes(old: object, new: object, attributes: tuple[str, ...]) -> dict[str, dict[str, object]]:
+    changes: dict[str, dict[str, object]] = {}
+    for attribute in attributes:
+        before = getattr(old, attribute)
+        after = getattr(new, attribute)
+        if attribute == "triggers":
+            before = [trigger.__dict__ for trigger in before]
+            after = [trigger.__dict__ for trigger in after]
+        if not _same(attribute, before, after):
+            changes[attribute] = {"from": before, "to": after}
+    return changes
+
+
+def _character_length_reduced(old: Field, new: Field) -> bool:
+    if "char" not in old.data_type.casefold() or "char" not in new.data_type.casefold():
+        return False
+    old_length = _character_length(old)
+    new_length = _character_length(new)
+    return old_length is not None and new_length is not None and new_length < old_length
+
+
+def _character_length(item: Field) -> int | None:
+    match = re.search(r"x\s*\(\s*(\d+)\s*\)", item.format or "", re.I)
+    return int(match.group(1)) if match else None
+
+
+# --------------------------------------------------------------------------- inputs
 
 
 def _workspace_relative_schema_path(schema_file: str) -> str:
@@ -124,501 +1315,3 @@ def _git_schema_contents(repository_root: Path, ref: str, schema_file: str) -> b
         suffix = f": {detail}" if detail else ""
         raise ValueError(f"Could not read Git schema '{revision_path}'{suffix}") from error
     return result.stdout
-
-
-def _diff_schemas(
-    base: DatabaseSchema,
-    target: DatabaseSchema,
-    database: str,
-    source: dict[str, str],
-) -> dict[str, object]:
-    summary = {
-        "additive_changes": 0,
-        "potential_data_migrations": 0,
-        "breaking_changes": 0,
-    }
-    table_diff = _diff_named_objects(
-        base.tables,
-        target.tables,
-        lambda old, new: _diff_table(old, new, summary),
-        summary,
-        removed_reason="Removing a table can break consumers of its schema.",
-    )
-    sequence_diff = _diff_sequences(base, target, summary)
-    return {
-        "database": database,
-        "source": source,
-        "tables": table_diff,
-        "sequences": sequence_diff,
-        "summary": summary,
-    }
-
-
-def _render_delta_df(
-    base: DatabaseSchema, target: DatabaseSchema, diff: dict[str, object]
-) -> str:
-    tables_diff = diff["tables"]
-    sequences_diff = diff["sequences"]
-    if not isinstance(tables_diff, dict) or not isinstance(sequences_diff, dict):
-        raise ValueError("Could not render a delta .df from the schema comparison.")
-
-    add_tables: list[str] = []
-    add_fields: list[str] = []
-    add_indexes: list[str] = []
-    updates: list[str] = []
-    drop_indexes: list[str] = []
-    drop_fields: list[str] = []
-    drop_sequences: list[str] = []
-    drop_tables: list[str] = []
-
-    added_table_names = set(tables_diff["added"])
-    removed_table_names = set(tables_diff["removed"])
-    for table_name in sorted(added_table_names, key=_sort_key):
-        table = target.tables[table_name]
-        add_tables.append(_definition(target, ("table", table.name)))
-        add_fields.extend(
-            _definition(target, ("field", table.name, field.name))
-            for field in sorted(table.fields, key=lambda item: _sort_key(item.name))
-        )
-        add_indexes.extend(
-            _definition(target, ("index", table.name, index.name))
-            for index in sorted(table.indexes, key=lambda item: _sort_key(item.name))
-        )
-
-    for table_name in sorted(removed_table_names, key=_sort_key):
-        drop_tables.append(f'DROP TABLE "{table_name}"')
-
-    modified_tables = tables_diff["modified"]
-    if not isinstance(modified_tables, list):
-        raise ValueError("Could not render a delta .df from the schema comparison.")
-    primary_index_updates: list[str] = []
-    for table_diff in modified_tables:
-        if not isinstance(table_diff, dict):
-            continue
-        table_name = table_diff["name"]
-        old_table = base.tables[table_name]
-        new_table = target.tables[table_name]
-
-        table_changes = table_diff.get("changes", {})
-        if table_changes:
-            if not isinstance(table_changes, dict):
-                raise ValueError(f"Could not render table changes for '{table_name}'.")
-            properties: list[str] = []
-            for attribute, property_name in (
-                ("description", "DESCRIPTION"),
-                ("dump_name", "DUMP-NAME"),
-            ):
-                if attribute in table_changes:
-                    properties.append(
-                        _updated_property(
-                            target,
-                            ("table", table_name),
-                            property_name,
-                        )
-                    )
-            if "triggers" in table_changes:
-                removed_triggers = set(old_table.triggers) - set(new_table.triggers)
-                if removed_triggers:
-                    raise ValueError(
-                        f"Delta export does not support removing table triggers on '{table_name}'."
-                    )
-                properties.extend(
-                    line.strip()
-                    for line in _definition(target, ("table", table_name)).splitlines()
-                    if line.lstrip().startswith("TABLE-TRIGGER ")
-                )
-            if properties:
-                updates.append(f'UPDATE TABLE "{table_name}"\n' + "\n".join(f"  {line}" for line in properties))
-
-        fields_diff = table_diff["fields"]
-        if not isinstance(fields_diff, dict):
-            raise ValueError(f"Could not render field changes for '{table_name}'.")
-        for field_name in sorted(fields_diff["added"], key=_sort_key):
-            add_fields.append(_definition(target, ("field", table_name, field_name)))
-        for field_name in sorted(fields_diff["removed"], key=_sort_key):
-            drop_fields.append(f'DROP FIELD "{field_name}" OF "{table_name}"')
-        for field_diff in fields_diff["modified"]:
-            updates.append(_render_field_update(target, table_name, field_diff))
-
-        indexes_diff = table_diff["indexes"]
-        if not isinstance(indexes_diff, dict):
-            raise ValueError(f"Could not render index changes for '{table_name}'.")
-        for index_name in sorted(indexes_diff["added"], key=_sort_key):
-            add_indexes.append(_definition(target, ("index", table_name, index_name)))
-        for index_name in sorted(indexes_diff["removed"], key=_sort_key):
-            drop_indexes.append(f'DROP INDEX "{index_name}" ON "{table_name}"')
-        for index_diff in indexes_diff["modified"]:
-            index_name = index_diff["name"]
-            drop_indexes.append(f'DROP INDEX "{index_name}" ON "{table_name}"')
-            add_indexes.append(_definition(target, ("index", table_name, index_name)))
-
-        old_primary = next((index.name for index in old_table.indexes if index.primary), None)
-        new_primary = next((index.name for index in new_table.indexes if index.primary), None)
-        if old_primary != new_primary and new_primary is not None:
-            primary_index_updates.append(
-                f'UPDATE PRIMARY INDEX "{new_primary}" ON "{table_name}"'
-            )
-
-    for sequence_name in sorted(sequences_diff["added"], key=_sort_key):
-        add_sequences = _definition(target, ("sequence", sequence_name))
-        updates.append(add_sequences)
-    for sequence_diff in sequences_diff["modified"]:
-        updates.append(_render_sequence_update(target, sequence_diff))
-    for sequence_name in sorted(sequences_diff["removed"], key=_sort_key):
-        drop_sequences.append(f'DROP SEQUENCE "{sequence_name}"')
-
-    blocks = [
-        *add_tables,
-        *add_fields,
-        *updates,
-        *drop_indexes,
-        *add_indexes,
-        *primary_index_updates,
-        *drop_fields,
-        *drop_sequences,
-        *drop_tables,
-    ]
-    definition_data = ("\r\n\r\n".join(blocks) + "\r\n\r\n.\r\n").replace(
-        "\r\n", "\n"
-    ).replace("\n", "\r\n")
-    footer_length = len(definition_data.encode("utf-8"))
-    return f"{definition_data}PSC\r\ncpstream=UTF-8\r\n.\r\n{footer_length:010d}\r\n"
-
-
-def _render_field_update(
-    target: DatabaseSchema, table_name: str, field_diff: dict[str, object]
-) -> str:
-    field_name = str(field_diff["name"])
-    field = next(field for field in target.tables[table_name].fields if field.name == field_name)
-    changes = field_diff["changes"]
-    if not isinstance(changes, dict):
-        raise ValueError(f"Could not render field changes for '{field_name}'.")
-    header = f'UPDATE FIELD "{field_name}" OF "{table_name}"'
-    if "data_type" in changes:
-        header += f" AS {field.data_type}"
-    properties = [
-        _updated_property(target, ("field", table_name, field_name), property_name, field.mandatory)
-        for attribute, property_name in (
-            ("format", "FORMAT"),
-            ("initial", "INITIAL"),
-            ("validation_expression", "VALEXP"),
-            ("validation_message", "VALMSG"),
-            ("label", "LABEL"),
-            ("help_text", "HELP"),
-            ("mandatory", "MANDATORY"),
-        )
-        if attribute in changes
-    ]
-    return "\n".join([header, *(f"  {property_line}" for property_line in properties)])
-
-
-def _render_sequence_update(
-    target: DatabaseSchema, sequence_diff: dict[str, object]
-) -> str:
-    sequence_name = str(sequence_diff["name"])
-    changes = sequence_diff["changes"]
-    if not isinstance(changes, dict):
-        raise ValueError(f"Could not render sequence changes for '{sequence_name}'.")
-    properties = [
-        _updated_property(target, ("sequence", sequence_name), property_name)
-        for attribute, property_name in (
-            ("initial", "INITIAL"),
-            ("increment", "INCREMENT"),
-            ("minimum", "MIN-VAL"),
-            ("cycle_on_limit", "CYCLE-ON-LIMIT"),
-        )
-        if attribute in changes
-    ]
-    return "\n".join(
-        [f'UPDATE SEQUENCE "{sequence_name}"', *(f"  {property_line}" for property_line in properties)]
-    )
-
-
-def _definition(schema: DatabaseSchema, key: tuple[str, ...]) -> str:
-    try:
-        return schema.definitions[key].replace("\r\n", "\n").replace("\n", "\r\n")
-    except KeyError as error:
-        raise ValueError(f"Could not find the source definition for {key!r}.") from error
-
-
-def _updated_property(
-    schema: DatabaseSchema,
-    key: tuple[str, ...],
-    property_name: str,
-    mandatory: bool | None = None,
-) -> str:
-    if property_name == "MANDATORY":
-        return "MANDATORY" if mandatory else "MANDATORY no"
-    for line in _definition(schema, key).splitlines():
-        stripped = line.strip()
-        if stripped.casefold() == property_name.casefold() or stripped.casefold().startswith(
-            f"{property_name.casefold()} "
-        ):
-            return stripped
-    return f"{property_name} ?"
-
-
-def _diff_table(
-    old: Table, new: Table, summary: dict[str, int]
-) -> dict[str, object] | None:
-    fields = _diff_named_objects(
-        {field.name: field for field in old.fields},
-        {field.name: field for field in new.fields},
-        lambda first, second: _diff_field(first, second, summary),
-        summary,
-        removed_reason="Removing a field can break consumers and discard stored data.",
-        added_field=True,
-    )
-    indexes = _diff_indexes(old, new, summary)
-    changes = _attribute_changes(old, new, ("description", "dump_name", "triggers"))
-    if not fields["added"] and not fields["removed"] and not fields["modified"] \
-            and not indexes["added"] and not indexes["removed"] and not indexes["modified"] \
-            and not changes:
-        return None
-    result: dict[str, object] = {
-        "name": old.name,
-        "fields": fields,
-        "indexes": indexes,
-    }
-    if changes:
-        result["changes"] = changes
-        result["classification"] = "potential_data_migration"
-        result["reason"] = "Changing table metadata or triggers may alter schema behavior."
-        summary["potential_data_migrations"] += 1
-    return result
-
-
-def _diff_field(
-    old: Field, new: Field, summary: dict[str, int]
-) -> dict[str, object] | None:
-    changes = _attribute_changes(old, new, _FIELD_ATTRIBUTES)
-    if not changes:
-        return None
-
-    if "data_type" in changes:
-        classification = "breaking"
-        reason = "Changing a field data type can require conversion of existing data."
-    elif _character_length_reduced(old, new):
-        classification = "potential_data_migration"
-        reason = (
-            "Reducing a character field format length does not truncate stored data "
-            "(OpenEdge stores variable length), but can truncate display or input."
-        )
-    elif changes.get("mandatory") == {"from": False, "to": True}:
-        classification = "potential_data_migration"
-        reason = "Making a field mandatory can fail when existing rows have no value."
-    elif "mandatory" in changes:
-        classification = "potential_data_migration"
-        reason = "Changing whether a field is mandatory can affect existing rows."
-    else:
-        classification = "potential_data_migration"
-        changed_attribute = next(iter(changes))
-        reason = f"Changing field {changed_attribute.replace('_', ' ')} may require data or application updates."
-    summary_key = (
-        "breaking_changes" if classification == "breaking" else "potential_data_migrations"
-    )
-    summary[summary_key] += 1
-    return {
-        "name": old.name,
-        "changes": changes,
-        "classification": classification,
-        "reason": reason,
-    }
-
-
-def _character_length_reduced(old: Field, new: Field) -> bool:
-    if "char" not in old.data_type.casefold() or "char" not in new.data_type.casefold():
-        return False
-    old_length = _character_length(old)
-    new_length = _character_length(new)
-    return old_length is not None and new_length is not None and new_length < old_length
-
-
-def _character_length(field: Field) -> int | None:
-    for value in (field.data_type, field.format or ""):
-        match = re.search(r"(?:x\s*\(\s*(\d+)\s*\)|character\s*\(\s*(\d+)\s*\))", value, re.I)
-        if match:
-            return int(match.group(1) or match.group(2))
-    return None
-
-
-def _diff_indexes(
-    old: Table, new: Table, summary: dict[str, int]
-) -> dict[str, object]:
-    old_indexes = {index.name: index for index in old.indexes}
-    new_indexes = {index.name: index for index in new.indexes}
-    added = sorted(new_indexes.keys() - old_indexes.keys(), key=_sort_key)
-    removed = sorted(old_indexes.keys() - new_indexes.keys(), key=_sort_key)
-    modified: list[dict[str, object]] = []
-    key_added: list[str] = []
-    key_removed: list[str] = []
-    key_modified: list[str] = []
-
-    for name in added:
-        index = new_indexes[name]
-        key_index = index.primary or index.unique
-        if key_index:
-            key_added.append(name)
-            summary["breaking_changes"] += 1
-        else:
-            summary["additive_changes"] += 1
-    for name in removed:
-        index = old_indexes[name]
-        if index.primary or index.unique:
-            key_removed.append(name)
-    for name in sorted(old_indexes.keys() & new_indexes.keys(), key=_sort_key):
-        before = old_indexes[name]
-        after = new_indexes[name]
-        changes = _attribute_changes(before, after, ("fields", "primary", "unique"))
-        if not changes:
-            continue
-        is_key_change = (
-            before.primary or before.unique or after.primary or after.unique
-        )
-        if is_key_change:
-            classification = "breaking"
-            reason = "Changing a primary or unique index can invalidate keys or dependent data."
-            key_modified.append(name)
-            summary["breaking_changes"] += 1
-        else:
-            classification = "potential_data_migration"
-            reason = "Changing an index definition can affect validation and query behavior."
-            summary["potential_data_migrations"] += 1
-        modified.append(
-            {
-                "name": name,
-                "changes": changes,
-                "classification": classification,
-                "reason": reason,
-            }
-        )
-
-    summary["breaking_changes"] += len(removed)
-    return {
-        "added": added,
-        "removed": removed,
-        "modified": modified,
-        "added_details": [
-            {
-                "name": name,
-                "classification": (
-                    "breaking"
-                    if new_indexes[name].primary or new_indexes[name].unique
-                    else "additive"
-                ),
-                **(
-                    {"reason": "Adding a primary or unique index can constrain or invalidate existing data."}
-                    if new_indexes[name].primary or new_indexes[name].unique
-                    else {}
-                ),
-            }
-            for name in added
-        ],
-        "removed_classification": "breaking",
-        "removed_reason": "Removing an index can break consumers or remove a key constraint.",
-        "primary_or_unique": {
-            "added": sorted(set(key_added), key=_sort_key),
-            "removed": sorted(set(key_removed), key=_sort_key),
-            "modified": key_modified,
-        },
-    }
-
-
-def _diff_sequences(
-    base: DatabaseSchema, target: DatabaseSchema, summary: dict[str, int]
-) -> dict[str, object]:
-    old_sequences = {sequence.name: sequence for sequence in base.sequences}
-    new_sequences = {sequence.name: sequence for sequence in target.sequences}
-    added = sorted(new_sequences.keys() - old_sequences.keys(), key=_sort_key)
-    removed = sorted(old_sequences.keys() - new_sequences.keys(), key=_sort_key)
-    modified: list[dict[str, object]] = []
-    summary["additive_changes"] += len(added)
-    summary["breaking_changes"] += len(removed)
-    for name in sorted(old_sequences.keys() & new_sequences.keys(), key=_sort_key):
-        changes = _attribute_changes(
-            old_sequences[name], new_sequences[name], _SEQUENCE_ATTRIBUTES
-        )
-        if changes:
-            modified.append(
-                {
-                    "name": name,
-                    "changes": changes,
-                    "classification": "potential_data_migration",
-                    "reason": "Changing sequence settings can alter generated values.",
-                }
-            )
-            summary["potential_data_migrations"] += 1
-    return {
-        "added": added,
-        "removed": removed,
-        "modified": modified,
-        "added_classification": "additive",
-        "removed_classification": "breaking",
-        "removed_reason": "Removing a sequence can break code that requests its values.",
-    }
-
-
-def _diff_named_objects(
-    old_objects: dict[str, Any],
-    new_objects: dict[str, Any],
-    compare: Callable[[Any, Any], dict[str, object] | None],
-    summary: dict[str, int],
-    *,
-    removed_reason: str,
-    added_field: bool = False,
-) -> dict[str, object]:
-    added = sorted(new_objects.keys() - old_objects.keys(), key=_sort_key)
-    removed = sorted(old_objects.keys() - new_objects.keys(), key=_sort_key)
-    modified: list[dict[str, object]] = []
-    if added_field:
-        fields = [new_objects[name] for name in added]
-        for field in fields:
-            if field.mandatory:
-                summary["potential_data_migrations"] += 1
-            else:
-                summary["additive_changes"] += 1
-    else:
-        summary["additive_changes"] += len(added)
-    summary["breaking_changes"] += len(removed)
-    for name in sorted(old_objects.keys() & new_objects.keys(), key=_sort_key):
-        difference = compare(old_objects[name], new_objects[name])
-        if difference is not None:
-            modified.append(difference)
-    result: dict[str, object] = {"added": added, "removed": removed, "modified": modified}
-    if added_field:
-        result["added_details"] = [
-            {
-                "name": field.name,
-                "classification": (
-                    "potential_data_migration" if field.mandatory else "additive"
-                ),
-                **(
-                    {"reason": "Adding a mandatory field can fail for existing rows without a value."}
-                    if field.mandatory
-                    else {}
-                ),
-            }
-            for field in (new_objects[name] for name in added)
-        ]
-    else:
-        result["added_classification"] = "additive"
-    if removed:
-        result["removed_classification"] = "breaking"
-        result["removed_reason"] = removed_reason
-    return result
-
-
-def _attribute_changes(
-    old: object, new: object, attributes: tuple[str, ...]
-) -> dict[str, dict[str, object]]:
-    old_values = asdict(old)
-    new_values = asdict(new)
-    return {
-        attribute: {"from": old_values[attribute], "to": new_values[attribute]}
-        for attribute in attributes
-        if old_values[attribute] != new_values[attribute]
-    }
-
-
-def _sort_key(name: str) -> tuple[str, str]:
-    return name.casefold(), name
