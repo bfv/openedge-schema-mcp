@@ -6,8 +6,11 @@ import os
 from dataclasses import asdict
 from importlib.metadata import version as package_version
 from pathlib import Path
+from typing import Annotated, Literal
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from .schema import SchemaCatalog, table_details
 from .schema_diff import compare_schema_versions as _compare_schema_versions
@@ -27,14 +30,29 @@ def catalog() -> SchemaCatalog:
     return shared
 
 
-@mcp.tool()
+# Lets MCP clients auto-approve tools that only read the schema and the relationship catalog.
+READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+
+Database = Annotated[str, Field(description="Database name as configured in openedge-project.json.")]
+Table = Annotated[str, Field(description="Table name (case-insensitive).")]
+OptionalTable = Annotated[str | None, Field(description="Optional table name (case-insensitive) to filter on.")]
+Direction = Literal["both", "outgoing", "incoming"]
+Cardinality = Literal["many-to-one", "one-to-one", "many-to-many"]
+
+
+@mcp.tool(annotations=READ_ONLY)
 def list_databases() -> list[dict[str, object]]:
     """List databases configured in openedge-project.json without exposing connection strings."""
     return catalog().databases()
 
 
-@mcp.tool()
-def list_tables(database: str, pattern: str | None = None) -> list[dict[str, str | None]]:
+@mcp.tool(annotations=READ_ONLY)
+def list_tables(
+    database: Database,
+    pattern: Annotated[
+        str | None, Field(description="Case-insensitive fragment of the table name; omit to list all tables.")
+    ] = None,
+) -> list[dict[str, str | None]]:
     """List tables and descriptions, optionally filtering by a case-insensitive name fragment."""
     schema = catalog().schema(database)
     needle = pattern.casefold() if pattern else ""
@@ -45,19 +63,23 @@ def list_tables(database: str, pattern: str | None = None) -> list[dict[str, str
     ]
 
 
-@mcp.tool()
-def describe_table(database: str, table: str) -> dict[str, object]:
+@mcp.tool(annotations=READ_ONLY)
+def describe_table(database: Database, table: Table) -> dict[str, object]:
     """Return fields, indexes, and triggers for one table."""
     return table_details(catalog().schema(database).table(table))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_table_context(
-    database: str,
-    table: str,
-    relationship_depth: int = 1,
-    include_related_fields: bool = False,
-    max_related_tables: int = 20,
+    database: Database,
+    table: Table,
+    relationship_depth: Annotated[
+        int, Field(ge=1, description="How many relationship hops to follow from the table.")
+    ] = 1,
+    include_related_fields: Annotated[
+        bool, Field(description="Include all fields of each related table, not only its relationship and key fields.")
+    ] = False,
+    max_related_tables: Annotated[int, Field(ge=1, description="Maximum number of related tables to return.")] = 20,
 ) -> dict[str, object]:
     """Return schema details and bounded configured-relationship context for one table."""
     return catalog().table_context(
@@ -69,8 +91,12 @@ def get_table_context(
     )
 
 
-@mcp.tool()
-def find_field(database: str, field: str, table: str | None = None) -> list[dict[str, object]]:
+@mcp.tool(annotations=READ_ONLY)
+def find_field(
+    database: Database,
+    field: Annotated[str, Field(description="Case-insensitive fragment of the field name.")],
+    table: OptionalTable = None,
+) -> list[dict[str, object]]:
     """Find fields by case-insensitive name, optionally within one table."""
     schema = catalog().schema(database)
     tables = [schema.table(table)] if table else schema.tables.values()
@@ -89,57 +115,84 @@ def find_field(database: str, field: str, table: str | None = None) -> list[dict
     ]
 
 
-@mcp.tool()
-def list_indexes(database: str, table: str) -> list[dict[str, object]]:
+@mcp.tool(annotations=READ_ONLY)
+def list_indexes(database: Database, table: Table) -> list[dict[str, object]]:
     """List indexes and ordered fields for a table."""
     return [asdict(index) for index in catalog().schema(database).table(table).indexes]
 
 
-@mcp.tool()
-def list_sequences(database: str) -> list[dict[str, object]]:
+@mcp.tool(annotations=READ_ONLY)
+def list_sequences(database: Database) -> list[dict[str, object]]:
     """List sequences defined in the database schema."""
     return [asdict(sequence) for sequence in catalog().schema(database).sequences]
 
 
-@mcp.tool()
-def find_relationships(database: str, table: str | None = None, direction: str = "both") -> list[dict[str, object]]:
+@mcp.tool(annotations=READ_ONLY)
+def find_relationships(
+    database: Database,
+    table: OptionalTable = None,
+    direction: Annotated[
+        Direction,
+        Field(description="With a table: relationships from it (outgoing), to it (incoming), or both."),
+    ] = "both",
+) -> list[dict[str, object]]:
     """Find configured table relationships, optionally filtered by table and direction."""
     return catalog().relationships(database, table, direction)
 
 
-@mcp.tool()
-def get_related_tables(database: str, table: str, depth: int = 1) -> list[dict[str, object]]:
+@mcp.tool(annotations=READ_ONLY)
+def get_related_tables(
+    database: Database,
+    table: Table,
+    depth: Annotated[int, Field(ge=1, description="How many relationship hops to follow.")] = 1,
+) -> list[dict[str, object]]:
     """Return tables connected to one table by configured relationships."""
     return catalog().related_tables(database, table, depth)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def find_relationship_path(
-    from_database: str, from_table: str, to_database: str, to_table: str, max_depth: int = 4
+    from_database: Annotated[str, Field(description="Database of the start table.")],
+    from_table: Annotated[str, Field(description="Start table (case-insensitive).")],
+    to_database: Annotated[str, Field(description="Database of the end table.")],
+    to_table: Annotated[str, Field(description="End table (case-insensitive).")],
+    max_depth: Annotated[int, Field(ge=1, description="Maximum number of relationship hops in the path.")] = 4,
 ) -> list[dict[str, object]]:
     """Find the shortest configured relationship path between two tables."""
     return catalog().relationship_path(from_database, from_table, to_database, to_table, max_depth)
 
 
-@mcp.tool()
-def suggest_relationships(database: str, table: str | None = None) -> list[dict[str, object]]:
+@mcp.tool(annotations=READ_ONLY)
+def suggest_relationships(database: Database, table: OptionalTable = None) -> list[dict[str, object]]:
     """Suggest local relationship candidates; review them before adding configuration."""
     return catalog().suggested_relationships(database, table)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+    )
+)
 def add_relationship(
-    database: str,
-    from_table: str,
-    from_fields: list[str],
-    to_table: str,
-    to_fields: list[str],
-    to_database: str | None = None,
-    cardinality: str = "many-to-one",
-    name: str | None = None,
-    description: str | None = None,
+    database: Annotated[str, Field(description="Database of from_table; its relationship catalog file is updated.")],
+    from_table: Annotated[str, Field(description="Table that holds the referencing fields.")],
+    from_fields: Annotated[list[str], Field(description="Referencing fields in from_table, in order.")],
+    to_table: Annotated[str, Field(description="Referenced table.")],
+    to_fields: Annotated[
+        list[str], Field(description="Referenced fields in to_table, matching from_fields by position.")
+    ],
+    to_database: Annotated[
+        str | None, Field(description="Database of to_table when it differs from database; omit for the same one.")
+    ] = None,
+    cardinality: Annotated[Cardinality, Field(description="Cardinality from from_table to to_table.")] = "many-to-one",
+    name: Annotated[str | None, Field(description="Optional relationship name.")] = None,
+    description: Annotated[str | None, Field(description="Optional human-readable description.")] = None,
 ) -> dict[str, object]:
-    """Validate and add a relationship to the configured JSON catalog."""
+    """Validate and add a relationship to the configured JSON catalog.
+
+    This tool writes to disk: it adds the relationship to the relationship catalog file of the database
+    (by default schema-relations/<database>.json). The relationship is validated against the schema first.
+    """
     return catalog().add_relationship(
         database,
         from_table,
@@ -153,8 +206,13 @@ def add_relationship(
     )
 
 
-@mcp.tool()
-def search_schema(database: str, query: str) -> list[dict[str, str]]:
+@mcp.tool(annotations=READ_ONLY)
+def search_schema(
+    database: Database,
+    query: Annotated[
+        str, Field(description="Case-insensitive text to find in table and field names, descriptions, labels and help.")
+    ],
+) -> list[dict[str, str]]:
     """Search table names, field names, descriptions, labels, and help text."""
     needle = query.casefold()
     matches: list[dict[str, str]] = []
