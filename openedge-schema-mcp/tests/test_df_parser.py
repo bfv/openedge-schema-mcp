@@ -8,7 +8,7 @@ class TokenizerTests(unittest.TestCase):
     def test_doubled_quotes_unknown_values_and_multiline_strings(self) -> None:
         records = tokenize_records('  VALEXP "b <> """""\n  INITIAL ?\n  DESCRIPTION "one\ntwo"\n')
 
-        self.assertEqual(['VALEXP', 'b <> ""'], [token.value for token in records[0][0]])
+        self.assertEqual(["VALEXP", 'b <> ""'], [token.value for token in records[0][0]])
         self.assertIsNone(records[1][0][1].value)
         self.assertEqual("one\ntwo", records[2][0][1].value)
         self.assertEqual(3, len(records))
@@ -22,7 +22,7 @@ class StatementTests(unittest.TestCase):
     def test_reads_statements_until_the_trailer(self) -> None:
         document = parse_df_document(
             '# a comment\nADD TABLE "T"\n  FROZEN\n\nADD FIELD "a" OF "T" AS character\n'
-            '  NOT-CASE-SENSITIVE\n\n.\nPSC\ncpstream=ISO8859-1\n.\n0000000060\n'
+            "  NOT-CASE-SENSITIVE\n\n.\nPSC\ncpstream=ISO8859-1\n.\n0000000060\n"
         )
 
         self.assertEqual(["TABLE", "FIELD"], [statement.object_type for statement in document.statements])
@@ -34,7 +34,9 @@ class StatementTests(unittest.TestCase):
     def test_reads_index_flags_before_the_object_word(self) -> None:
         statement = parse_df_document('UPDATE PRIMARY INDEX "Key" ON "T"\n').statements[0]
 
-        self.assertEqual(("UPDATE", "INDEX", "Key", "T"), (statement.action, statement.object_type, statement.name, statement.owner))
+        self.assertEqual(
+            ("UPDATE", "INDEX", "Key", "T"), (statement.action, statement.object_type, statement.name, statement.owner)
+        )
         self.assertEqual(["PRIMARY"], statement.flags)
 
     def test_reads_rename_target(self) -> None:

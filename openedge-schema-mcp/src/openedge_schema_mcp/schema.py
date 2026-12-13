@@ -182,6 +182,7 @@ class DatabaseSchema:
     def sequence(self, sequence_name: str) -> Sequence | None:
         return next((item for item in self.sequences if item.name.casefold() == sequence_name.casefold()), None)
 
+
 class SchemaCatalog:
     """Loads project database definitions and their exported schemas."""
 
@@ -387,11 +388,22 @@ class SchemaCatalog:
                         continue
                     suggestions.append(
                         {
-                            "from": {"database": source_schema.name, "table": source_table.name, "fields": [source_field.name]},
-                            "to": {"database": source_schema.name, "table": target_table.name, "fields": [target_field.name]},
+                            "from": {
+                                "database": source_schema.name,
+                                "table": source_table.name,
+                                "fields": [source_field.name],
+                            },
+                            "to": {
+                                "database": source_schema.name,
+                                "table": target_table.name,
+                                "fields": [target_field.name],
+                            },
                             "cardinality": "many-to-one",
                             "confidence": "high",
-                            "evidence": ["matching field name and data type", "target field is a single-field unique index"],
+                            "evidence": [
+                                "matching field name and data type",
+                                "target field is a single-field unique index",
+                            ],
                         }
                     )
         return suggestions
@@ -544,8 +556,12 @@ class SchemaCatalog:
     def _write_relationship_document(self, relations_file: Path, document: dict[str, object]) -> None:
         relations_file.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=relations_file.parent,
-            prefix=f".{relations_file.name}.", suffix=".tmp", delete=False,
+            mode="w",
+            encoding="utf-8",
+            dir=relations_file.parent,
+            prefix=f".{relations_file.name}.",
+            suffix=".tmp",
+            delete=False,
         ) as temporary_file:
             json.dump(document, temporary_file, indent=2)
             temporary_file.write("\n")
@@ -587,8 +603,12 @@ class SchemaCatalog:
         database_name = endpoint.get("database", default_database)
         table_name = endpoint.get("table")
         field_names = endpoint.get("fields")
-        if not isinstance(database_name, str) or not isinstance(table_name, str) or not (
-            isinstance(field_names, list) and all(isinstance(field, str) for field in field_names) and field_names
+        if (
+            not isinstance(database_name, str)
+            or not isinstance(table_name, str)
+            or not (
+                isinstance(field_names, list) and all(isinstance(field, str) for field in field_names) and field_names
+            )
         ):
             raise ValueError(f"Relationship endpoint is invalid in {relations_file}")
         # Remember which schema each endpoint was checked against, so a changed .df invalidates the cache.
@@ -635,9 +655,7 @@ def parse_df(database_name: str, schema_file: Path | str) -> DatabaseSchema:
     return _parse_df_text(database_name, schema_path, text)
 
 
-def parse_df_contents(
-    database_name: str, contents: bytes, schema_file: Path | str
-) -> DatabaseSchema:
+def parse_df_contents(database_name: str, contents: bytes, schema_file: Path | str) -> DatabaseSchema:
     """Parse schema bytes obtained from a source other than the filesystem."""
     schema_path = Path(schema_file)
     return _parse_df_text(database_name, schema_path, _decode_df_text(contents, schema_path))
@@ -866,9 +884,8 @@ def _apply_index_statement(schema: DatabaseSchema, table: Table, statement: Stat
             for index in table.indexes:
                 index.primary = index is existing
         return
-    if statement.action == "UPDATE" and "INACTIVE" in statement.flags:
-        if existing is not None:
-            existing.active = False
+    if statement.action == "UPDATE" and "INACTIVE" in statement.flags and existing is not None:
+        existing.active = False
     if statement.action == "ADD":
         existing = Index(name=name, table=table.name)
         table.indexes.append(existing)
@@ -994,6 +1011,7 @@ def _property_text(item: Property) -> str:
         return keyword
     return f"{keyword} {item.text}"
 
+
 def table_details(table: Table) -> dict[str, object]:
     return asdict(table)
 
@@ -1057,7 +1075,8 @@ def _decode_df_text(contents: bytes, schema_path: Path) -> str:
         ) from error
     except UnicodeDecodeError as error:
         raise ValueError(
-            f"Schema file could not be decoded with cpstream '{source_encoding}' (normalized as '{encoding}'): {schema_path}"
+            f"Schema file could not be decoded with cpstream '{source_encoding}' "
+            f"(normalized as '{encoding}'): {schema_path}"
         ) from error
 
 

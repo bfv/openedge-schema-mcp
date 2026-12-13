@@ -66,9 +66,7 @@ class SchemaCatalogTests(unittest.TestCase):
     def test_suggests_relationship_from_matching_unique_field(self) -> None:
         suggestions = self.catalog.suggested_relationships("sports2020", "Order")
 
-        self.assertTrue(
-            any(suggestion["to"]["table"] == "Customer" for suggestion in suggestions)
-        )
+        self.assertTrue(any(suggestion["to"]["table"] == "Customer" for suggestion in suggestions))
 
     def test_loads_and_navigates_cross_database_relationships(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -202,12 +200,8 @@ class SchemaCatalogTests(unittest.TestCase):
             )
             catalog = SchemaCatalog(project_file)
 
-            created = catalog.add_relationship(
-                "sports2020", "OrderLine", ["OrderNum"], "Order", ["OrderNum"]
-            )
-            duplicate = catalog.add_relationship(
-                "sports2020", "OrderLine", ["OrderNum"], "Order", ["OrderNum"]
-            )
+            created = catalog.add_relationship("sports2020", "OrderLine", ["OrderNum"], "Order", ["OrderNum"])
+            duplicate = catalog.add_relationship("sports2020", "OrderLine", ["OrderNum"], "Order", ["OrderNum"])
 
             relations_file = project_directory / "schema-relations" / "sports2020.json"
             document = json.loads(relations_file.read_text(encoding="utf-8"))
@@ -222,16 +216,9 @@ class SchemaCatalogTests(unittest.TestCase):
             project_directory = Path(directory)
             schema_file = project_directory / "schema.df"
             schema_file.write_bytes(
-                (
-                    'ADD TABLE "Cafe"\n'
-                    '  DESCRIPTION "Café table"\n'
-                    "\n"
-                    ".\n"
-                    "PSC\n"
-                    'cpstream="ISO88591"\n'
-                    ".\n"
-                    "0000000001\n"
-                ).encode("iso-8859-1")
+                ('ADD TABLE "Cafe"\n  DESCRIPTION "Café table"\n\n.\nPSC\ncpstream="ISO88591"\n.\n0000000001\n').encode(
+                    "iso-8859-1"
+                )
             )
             project_file = project_directory / "openedge-project.json"
             project_file.write_text(
@@ -360,7 +347,9 @@ class RelationshipLookupTests(unittest.TestCase):
     def test_validates_relationships_again_when_the_schema_changes(self) -> None:
         self.catalog.relationships("demo")
 
-        self.schema_file.write_text('ADD TABLE "A"\n\nADD TABLE "B"\n\nADD FIELD "BId" OF "B" AS integer\n\n', encoding="utf-8")
+        self.schema_file.write_text(
+            'ADD TABLE "A"\n\nADD TABLE "B"\n\nADD FIELD "BId" OF "B" AS integer\n\n', encoding="utf-8"
+        )
 
         with self.assertRaisesRegex(ValueError, "Relationship field was not found in A"):
             self.catalog.relationships("demo")

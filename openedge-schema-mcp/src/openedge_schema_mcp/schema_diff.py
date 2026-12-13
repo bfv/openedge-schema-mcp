@@ -201,9 +201,7 @@ def parse_rename_definitions(lines: Iterable[str]) -> RenameDefinitions:
         elif kind == "S" and len(entries) == 3:
             definitions.sequences[entries[1].casefold()] = entries[2]
         else:
-            raise ValueError(
-                f"Invalid rename definition {raw_line!r}; use T,old,new or F,table,old,new or S,old,new."
-            )
+            raise ValueError(f"Invalid rename definition {raw_line!r}; use T,old,new or F,table,old,new or S,old,new.")
     return definitions
 
 
@@ -385,9 +383,7 @@ class _IncrementalDump:
             same_name_old = old.field(match.new_name)
             if same_name_old is not None and new_field is not None and _is_critical(same_name_old, new_field):
                 continue
-            self.lines.append(
-                f"RENAME FIELD {quote(match.old_name)} OF {quote(new.name)} TO {quote(match.new_name)}"
-            )
+            self.lines.append(f"RENAME FIELD {quote(match.old_name)} OF {quote(new.name)} TO {quote(match.new_name)}")
             renamed_in_place.add(match.old_name.casefold())
             renames_written = True
         if renames_written:
@@ -402,7 +398,9 @@ class _IncrementalDump:
             current_name = (
                 match.new_name
                 if old_field is not None and old_field.name.casefold() in renamed_in_place
-                else old_field.name if old_field is not None else match.new_name
+                else old_field.name
+                if old_field is not None
+                else match.new_name
             )
             to_int64 = False
             recreate = False
@@ -410,7 +408,9 @@ class _IncrementalDump:
                 to_int64 = _is_int64_widening(old_field, new_field)
                 recreate = _is_critical(old_field, new_field)
             if old_field is not None and recreate:
-                change.changed_fields.append(_FieldChange(new_field, old_field, True, match.old_name.casefold() != match.new_name.casefold()))
+                change.changed_fields.append(
+                    _FieldChange(new_field, old_field, True, match.old_name.casefold() != match.new_name.casefold())
+                )
                 if any(_index_uses(index, old_field.name) for index in old.indexes):
                     temporary = self._temporary_field_name(old_field.name, old, new, missing)
                     self._block(f"RENAME FIELD {quote(current_name)} OF {quote(new.name)} TO {quote(temporary)}")
@@ -509,7 +509,11 @@ class _IncrementalDump:
             target = self.renames.fields.get((new.name.casefold(), name.casefold()))
             if target is not None and target.casefold() in new_only:
                 match = next(
-                    (item for item in field_list if item.new_name.casefold() == target.casefold() and item.old_name is None),
+                    (
+                        item
+                        for item in field_list
+                        if item.new_name.casefold() == target.casefold() and item.old_name is None
+                    ),
                     None,
                 )
                 if match is not None:
@@ -529,7 +533,9 @@ class _IncrementalDump:
         adding = old is None
         lines: list[str] = []
 
-        def text(attribute: str, keyword: str, skip_when_adding: str = "blank", ignore_case: bool = False, sa: bool = False) -> None:
+        def text(
+            attribute: str, keyword: str, skip_when_adding: str = "blank", ignore_case: bool = False, sa: bool = False
+        ) -> None:
             value = getattr(new, attribute)
             if adding:
                 if skip_when_adding == "blank" and (value is None or value == ""):
@@ -597,7 +603,10 @@ class _IncrementalDump:
                 if new.lob_size is not None:
                     lines.append(f"LOB-SIZE {new.lob_size}")
                 if new.data_type.casefold() == "clob":
-                    for attribute, keyword in (("clob_codepage", "CLOB-CODEPAGE"), ("clob_collation", "CLOB-COLLATION")):
+                    for attribute, keyword in (
+                        ("clob_codepage", "CLOB-CODEPAGE"),
+                        ("clob_collation", "CLOB-COLLATION"),
+                    ):
                         if getattr(new, attribute) is not None:
                             lines.append(f"{keyword} {quote(getattr(new, attribute))}")
                     number("clob_type", "CLOB-TYPE")
@@ -652,9 +661,7 @@ class _IncrementalDump:
         for index in old.indexes:
             if index.name.casefold() in _DEFAULT_INDEX_NAMES:
                 continue
-            components = _index_components(
-                index, old, lambda name: old_names.get(name.casefold(), "*")
-            )
+            components = _index_components(index, old, lambda name: old_names.get(name.casefold(), "*"))
             old_entries.append(_IndexEntry(index.name, components, False))
             if index.primary:
                 primary_old = components
@@ -663,9 +670,7 @@ class _IncrementalDump:
         for index in new.indexes:
             if index.name.casefold() in _DEFAULT_INDEX_NAMES:
                 continue
-            components = _index_components(
-                index, new, lambda name: new_to_old.get(name.casefold()) or name
-            )
+            components = _index_components(index, new, lambda name: new_to_old.get(name.casefold()) or name)
             new_entries.append(_IndexEntry(index.name, components, True))
             if index.primary:
                 primary_new = components
@@ -778,10 +783,13 @@ class _IncrementalDump:
                 self.lines.append(f"  DESCRIPTION {quote(new.description)}")
             self.lines.append("")
         elif description_changed:
-            self._block(f"UPDATE INDEX {quote(new.name)} OF {quote(table_name)}", [f"DESCRIPTION {quote(new.description)}"])
-        if (not new.active and old.active) or description_changed:
-            if not any(item.name == new.name for item in change.indexes):
-                change.indexes.append(_IndexChange(new.name, old.name, new, old, "modified"))
+            self._block(
+                f"UPDATE INDEX {quote(new.name)} OF {quote(table_name)}", [f"DESCRIPTION {quote(new.description)}"]
+            )
+        if ((not new.active and old.active) or description_changed) and not any(
+            item.name == new.name for item in change.indexes
+        ):
+            change.indexes.append(_IndexChange(new.name, old.name, new, old, "modified"))
 
     def _resolve_index_conflict(
         self, name: str, old_entries: list[_IndexEntry], table_name: str, original_names: dict[str, str]
@@ -841,7 +849,9 @@ class _IncrementalDump:
                 self._block(f"ADD SEQUENCE {quote(sequence.name)}", lines)
                 continue
             if previous.multitenant != sequence.multitenant:
-                self.warnings.append(f'The multi-tenant setting of sequence "{sequence.name}" differs; it is not changed.')
+                self.warnings.append(
+                    f'The multi-tenant setting of sequence "{sequence.name}" differs; it is not changed.'
+                )
             lines = []
             if previous.initial != sequence.initial:
                 lines.append(f"INITIAL {_value(sequence.initial)}")
@@ -1085,7 +1095,15 @@ def _table_change_result(change: _TableChange, count) -> dict[str, object] | Non
 
     index_result, has_index_changes = _index_result(change, count)
     table_changes = _attribute_changes(change.old, change.new, _TABLE_ATTRIBUTES)
-    if not (added_fields or removed_fields or modified_fields or renamed_fields or has_index_changes or table_changes or change.renamed):
+    if not (
+        added_fields
+        or removed_fields
+        or modified_fields
+        or renamed_fields
+        or has_index_changes
+        or table_changes
+        or change.renamed
+    ):
         return None
     fields_result: dict[str, object] = {
         "added": [item.name for item in added_fields],
@@ -1158,7 +1176,9 @@ def _index_result(change: _TableChange, count) -> tuple[dict[str, object], bool]
     added = sorted((item for item in change.indexes if item.kind == "added"), key=lambda item: _sort_key(item.name))
     removed = sorted((item for item in change.indexes if item.kind == "removed"), key=lambda item: _sort_key(item.name))
     renamed = sorted((item for item in change.indexes if item.kind == "renamed"), key=lambda item: _sort_key(item.name))
-    modified = sorted((item for item in change.indexes if item.kind == "modified"), key=lambda item: _sort_key(item.name))
+    modified = sorted(
+        (item for item in change.indexes if item.kind == "modified"), key=lambda item: _sort_key(item.name)
+    )
 
     def is_key(index: Index | None) -> bool:
         return index is not None and (index.primary or index.unique)
