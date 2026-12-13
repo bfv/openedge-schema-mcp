@@ -92,33 +92,33 @@ Set `schemaRelationsDirectory` in `openedge-project.json` to use another directo
 
 ## 3. Compare schema versions
 
-Use `compare_schema_versions` to compare two `.df` exports or the same workspace-relative `.df` file across two Git references. It parses schema exports only; it does not connect to a database or change the working tree.
+Two read-only tools compare schema exports. They parse `.df` files only; they do not connect to a database or change the working tree.
 
-Compare two files:
+Compare two files with `compare_schema_files`:
 
 ```text
-compare_schema_versions(
+compare_schema_files(
   base_schema_file="schema/before.df",
   target_schema_file="schema/current.df",
 )
 ```
 
-Compare a schema file in Git:
+Compare one schema file across two Git references with `compare_schema_refs`:
 
 ```text
-compare_schema_versions(
+compare_schema_refs(
   base_ref="main",
   target_ref="feature/customer-credit-limit",
   schema_file="schema/current.df",
 )
 ```
 
-Provide exactly one of these parameter sets. In Git mode, `schema_file` must be a workspace-relative `.df` path. Optionally set `database` to name the compared schema in the response. The result groups table, field, index, and sequence changes (added, removed, renamed, modified), summarizes `additive_changes`, `potential_data_migrations`, and `breaking_changes`, and lists `warnings` such as area changes or unique indexes that are created inactive.
+Paths are resolved against the directory of `openedge-project.json` (see `OPENEDGE_PROJECT_FILE`), not the working directory of the server process. A relative `base_schema_file` or `target_schema_file` is relative to that directory. Both files must be inside the project directory or one of its subdirectories, checked after symbolic links and `..` are resolved. To compare exports stored elsewhere, set `OPENEDGE_SCHEMA_ALLOW_OUTSIDE_PROJECT=1` in the server's `env` in `.vscode/mcp.json`; the setting belongs to the user's configuration, so the model cannot turn it on. `schema_file` must be a relative `.df` path inside the project directory, and the Git repository is the one that contains the project file. Optionally set `database` to name the compared schema in the response. The result groups table, field, index, and sequence changes (added, removed, renamed, modified), summarizes `additive_changes`, `potential_data_migrations`, and `breaking_changes`, and lists `warnings` such as area changes or unique indexes that are created inactive.
 
 Set `include_delta_df=true` to also return a UTF-8 Data Administration delta file in `delta_df`. It contains the required PSC trailer and byte count and uses the line endings of the target `.df`; it is returned as text and is not written to disk.
 
 ```text
-compare_schema_versions(
+compare_schema_files(
   base_schema_file="schema/before.df",
   target_schema_file="schema/current.df",
   include_delta_df=true,
@@ -244,7 +244,8 @@ The last prompt invokes `add_relationship`. It validates the named databases, ta
 - `find_relationship_path`, including paths across databases
 - `suggest_relationships`, for relationship candidates to review
 - `add_relationship`, to validate and add a relationship to the JSON catalog
-- `compare_schema_versions`, to compare two `.df` files or one `.df` file across Git refs
+- `compare_schema_files`, to compare two `.df` files
+- `compare_schema_refs`, to compare one `.df` file across two Git refs
 
 ## Developing the server
 

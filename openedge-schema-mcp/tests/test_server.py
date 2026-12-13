@@ -1,5 +1,6 @@
 import asyncio
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -31,6 +32,42 @@ class ServerTests(unittest.TestCase):
 
         self.assertEqual(1, parse.call_count)
 
+    def test_compare_tools_resolve_paths_from_the_project_file_not_the_working_directory(self) -> None:
+        schema_file = (PROJECT_FILE.parent / "sports2020.df").resolve()
+        with (
+            tempfile.TemporaryDirectory() as elsewhere,
+            patch.dict(os.environ, {"OPENEDGE_PROJECT_FILE": str(PROJECT_FILE)}),
+            patch.dict(server._catalogs, clear=True),
+        ):
+            original = Path.cwd()
+            os.chdir(elsewhere)
+            try:
+                files = server.compare_schema_files("sports2020.df", "./sports2020.df")
+                refs = server.compare_schema_refs("HEAD", "HEAD", "sports2020.df")
+            finally:
+                os.chdir(original)
+
+        self.assertEqual(str(schema_file), files["source"]["base"])
+        self.assertEqual(str(schema_file), files["source"]["target"])
+        self.assertEqual("HEAD:examples/sports2020.df", refs["source"]["base"])
+        self.assertEqual("sports2020", refs["database"])
+
+    def test_compare_schema_files_outside_the_project_needs_the_opt_out(self) -> None:
+        sports2020 = (PROJECT_FILE.parent / "sports2020.df").read_text(encoding="utf-8")
+        environment = {"OPENEDGE_PROJECT_FILE": str(PROJECT_FILE), "OPENEDGE_SCHEMA_ALLOW_OUTSIDE_PROJECT": ""}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(server._catalogs, clear=True):
+            outside = Path(directory) / "outside.df"
+            outside.write_text(sports2020, encoding="utf-8")
+            with (
+                patch.dict(os.environ, environment),
+                self.assertRaisesRegex(ValueError, "OPENEDGE_SCHEMA_ALLOW_OUTSIDE_PROJECT"),
+            ):
+                server.compare_schema_files("sports2020.df", str(outside))
+            with patch.dict(os.environ, {**environment, "OPENEDGE_SCHEMA_ALLOW_OUTSIDE_PROJECT": "1"}):
+                result = server.compare_schema_files("sports2020.df", str(outside))
+
+        self.assertEqual(str(outside.resolve()), result["source"]["target"])
+
 
 class ToolSchemaTests(unittest.TestCase):
     @classmethod
@@ -38,9 +75,10 @@ class ToolSchemaTests(unittest.TestCase):
         cls.tools = {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
 
     def test_read_only_tools_are_annotated(self) -> None:
-        # The schema comparison tools are annotated in their own change.
-        read_only = [name for name in self.tools if name != "add_relationship" and not name.startswith("compare_")]
+        read_only = [name for name in self.tools if name != "add_relationship"]
         self.assertIn("describe_table", read_only)
+        self.assertIn("compare_schema_files", read_only)
+        self.assertIn("compare_schema_refs", read_only)
         for name in read_only:
             with self.subTest(tool=name):
                 annotations = self.tools[name].annotations
@@ -54,6 +92,18 @@ class ToolSchemaTests(unittest.TestCase):
         self.assertIs(False, tool.annotations.destructive_hint)
         self.assertIs(True, tool.annotations.idempotent_hint)
         self.assertIn("relationship catalog file", tool.description)
+
+    def test_compare_tools_replace_compare_schema_versions_with_required_inputs(self) -> None:
+        self.assertNotIn("compare_schema_versions", self.tools)
+        expected_required = {
+            "compare_schema_files": ["base_schema_file", "target_schema_file"],
+            "compare_schema_refs": ["base_ref", "target_ref", "schema_file"],
+        }
+        for name, required in expected_required.items():
+            with self.subTest(tool=name):
+                schema = self.tools[name].input_schema
+                self.assertEqual(required, schema["required"])
+                self.assertEqual(["inactive", "active"], schema["properties"]["unique_index_mode"]["enum"])
 
     def test_enumerated_parameters_publish_enum_values(self) -> None:
         direction = self.tools["find_relationships"].input_schema["properties"]["direction"]
@@ -76,8 +126,6 @@ class ToolSchemaTests(unittest.TestCase):
 
     def test_parameters_have_descriptions(self) -> None:
         for name, tool in self.tools.items():
-            if name.startswith("compare_"):
-                continue
             for parameter, schema in tool.input_schema.get("properties", {}).items():
                 with self.subTest(tool=name, parameter=parameter):
                     self.assertTrue(schema.get("description"))

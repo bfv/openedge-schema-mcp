@@ -26,6 +26,7 @@ from dataclasses import dataclass, field as dataclass_field
 import re
 import subprocess
 from pathlib import Path, PureWindowsPath
+from typing import Literal
 
 from .df_parser import quote
 from .schema import (
@@ -115,53 +116,87 @@ _BLANK_IS_UNKNOWN = {
 _DEFAULT_INDEX_NAMES = {"default", "sql-default"}
 
 
-def compare_schema_versions(
-    base_schema_file: str | None = None,
-    target_schema_file: str | None = None,
-    base_ref: str | None = None,
-    target_ref: str | None = None,
-    schema_file: str | None = None,
+UniqueIndexMode = Literal["inactive", "active"]
+
+
+def compare_schema_files(
+    base_schema_file: str,
+    target_schema_file: str,
+    project_directory: Path | str,
     database: str | None = None,
     include_delta_df: bool = False,
     renames: list[str] | None = None,
-    unique_index_mode: str = "inactive",
+    unique_index_mode: UniqueIndexMode = "inactive",
+    allow_outside_project: bool = False,
 ) -> dict[str, object]:
-    """Compare two local schema files or one schema path across two Git refs."""
-    file_mode = base_schema_file is not None or target_schema_file is not None
-    git_mode = base_ref is not None or target_ref is not None or schema_file is not None
-    if file_mode == git_mode:
-        raise ValueError("Provide exactly one comparison mode: two schema files or two Git refs and schema_file.")
+    """Compare two .df files; relative paths are resolved against ``project_directory``.
+
+    Both files must be inside ``project_directory`` (after resolving symlinks and ``..``) unless
+    ``allow_outside_project`` is set.
+    """
+    _validate_options(unique_index_mode)
+    rename_definitions = parse_rename_definitions(renames or [])
+    _validate_df_path(base_schema_file, "base_schema_file")
+    _validate_df_path(target_schema_file, "target_schema_file")
+    base_path = _project_path(project_directory, base_schema_file, "base_schema_file", allow_outside_project)
+    target_path = _project_path(project_directory, target_schema_file, "target_schema_file", allow_outside_project)
+    database_name = database or target_path.stem
+    base = parse_df(database_name, base_path)
+    target = parse_df(database_name, target_path)
+    source = {"mode": "files", "base": str(base_path), "target": str(target_path)}
+    return _compare(base, target, database_name, source, rename_definitions, include_delta_df, unique_index_mode)
+
+
+def compare_schema_refs(
+    base_ref: str,
+    target_ref: str,
+    schema_file: str,
+    project_directory: Path | str,
+    database: str | None = None,
+    include_delta_df: bool = False,
+    renames: list[str] | None = None,
+    unique_index_mode: UniqueIndexMode = "inactive",
+) -> dict[str, object]:
+    """Compare one .df file across two Git refs of the repository that contains ``project_directory``.
+
+    ``schema_file`` is relative to ``project_directory``; blobs are read from Git, so the working
+    tree is not changed.
+    """
+    _validate_options(unique_index_mode)
+    rename_definitions = parse_rename_definitions(renames or [])
+    for argument, ref in (("base_ref", base_ref), ("target_ref", target_ref)):
+        if not ref.strip():
+            raise ValueError(f"{argument} must not be empty.")
+    relative_path = _project_relative_schema_path(schema_file)
+    directory = Path(project_directory).resolve()
+    repository_path = _git_project_prefix(directory) + relative_path
+    base_contents = _git_schema_contents(directory, base_ref, repository_path)
+    target_contents = _git_schema_contents(directory, target_ref, repository_path)
+    database_name = database or Path(relative_path).stem
+    base = parse_df_contents(database_name, base_contents, repository_path)
+    target = parse_df_contents(database_name, target_contents, repository_path)
+    source = {
+        "mode": "git_refs",
+        "base": f"{base_ref}:{repository_path}",
+        "target": f"{target_ref}:{repository_path}",
+    }
+    return _compare(base, target, database_name, source, rename_definitions, include_delta_df, unique_index_mode)
+
+
+def _validate_options(unique_index_mode: str) -> None:
     if unique_index_mode not in {"active", "inactive"}:
         raise ValueError("unique_index_mode must be 'active' or 'inactive'.")
-    rename_definitions = parse_rename_definitions(renames or [])
 
-    if file_mode:
-        if not base_schema_file or not target_schema_file:
-            raise ValueError("File comparison requires both base_schema_file and target_schema_file.")
-        base_path = Path(base_schema_file).expanduser().resolve()
-        target_path = Path(target_schema_file).expanduser().resolve()
-        _validate_df_path(base_schema_file)
-        _validate_df_path(target_schema_file)
-        database_name = database or target_path.stem
-        base = parse_df(database_name, base_path)
-        target = parse_df(database_name, target_path)
-        source = {"mode": "files", "base": str(base_path), "target": str(target_path)}
-    else:
-        if not base_ref or not target_ref or not schema_file:
-            raise ValueError("Git comparison requires base_ref, target_ref, and schema_file.")
-        relative_path = _workspace_relative_schema_path(schema_file)
-        repository_root = _git_repository_root()
-        base_contents = _git_schema_contents(repository_root, base_ref, relative_path)
-        target_contents = _git_schema_contents(repository_root, target_ref, relative_path)
-        database_name = database or Path(relative_path).stem
-        base = parse_df_contents(database_name, base_contents, relative_path)
-        target = parse_df_contents(database_name, target_contents, relative_path)
-        source = {
-            "mode": "git_refs",
-            "base": f"{base_ref}:{relative_path}",
-            "target": f"{target_ref}:{relative_path}",
-        }
 
+def _compare(
+    base: DatabaseSchema,
+    target: DatabaseSchema,
+    database_name: str,
+    source: dict[str, str],
+    rename_definitions: RenameDefinitions,
+    include_delta_df: bool,
+    unique_index_mode: str,
+) -> dict[str, object]:
     plan = _IncrementalDump(base, target, rename_definitions, unique_index_mode == "inactive")
     delta_df = plan.render()
     result = _diff_result(plan, database_name, source)
@@ -1288,15 +1323,35 @@ def _character_length(item: Field) -> int | None:
 # --------------------------------------------------------------------------- inputs
 
 
-def _workspace_relative_schema_path(schema_file: str) -> str:
+_GIT_TIMEOUT_SECONDS = 30
+
+
+def _project_path(project_directory: Path | str, schema_file: str, argument: str, allow_outside_project: bool) -> Path:
+    """Resolve a schema-file argument; a relative path is relative to the project directory.
+
+    The resolved path (symlinks and ``..`` resolved) must be inside the project directory unless
+    ``allow_outside_project`` is set.
+    """
+    directory = Path(project_directory).resolve()
+    path = (directory / Path(schema_file).expanduser()).resolve()
+    if not allow_outside_project and not path.is_relative_to(directory):
+        raise ValueError(
+            f"{argument} must be inside the project directory (the directory of openedge-project.json). "
+            "Set OPENEDGE_SCHEMA_ALLOW_OUTSIDE_PROJECT=1 in the server environment to allow other locations."
+        )
+    return path
+
+
+def _project_relative_schema_path(schema_file: str) -> str:
     path = Path(schema_file)
     if (
         not schema_file.strip()
         or path.is_absolute()
         or PureWindowsPath(schema_file).is_absolute()
-        or ".." in path.parts
+        or PureWindowsPath(schema_file).anchor
+        or ".." in PureWindowsPath(schema_file).parts
     ):
-        raise ValueError("schema_file must be a workspace-relative .df path.")
+        raise ValueError("schema_file must be a .df path relative to the project directory.")
     _validate_df_path(schema_file, "schema_file")
     return path.as_posix()
 
@@ -1306,28 +1361,35 @@ def _validate_df_path(schema_file: str, argument: str = "schema file") -> None:
         raise ValueError(f"{argument} must identify a .df file.")
 
 
-def _git_repository_root() -> Path:
+def _run_git(arguments: list[str], cwd: Path) -> subprocess.CompletedProcess[bytes]:
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
+        return subprocess.run(
+            ["git", *arguments],
+            cwd=cwd,
             check=True,
             capture_output=True,
-            text=True,
+            timeout=_GIT_TIMEOUT_SECONDS,
         )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"Git did not respond within {_GIT_TIMEOUT_SECONDS} seconds (git {arguments[0]}).") from error
+
+
+def _git_project_prefix(project_directory: Path) -> str:
+    """Return the project directory's path inside its Git repository, as "" or "sub/dir/"."""
+    try:
+        result = _run_git(["rev-parse", "--show-prefix"], project_directory)
     except (OSError, subprocess.CalledProcessError) as error:
-        raise ValueError("Git ref comparison requires a Git workspace.") from error
-    return Path(result.stdout.strip())
+        raise ValueError(
+            f"Git ref comparison requires the project directory to be in a Git repository: {project_directory}"
+        ) from error
+    return result.stdout.decode("utf-8", errors="replace").strip()
 
 
-def _git_schema_contents(repository_root: Path, ref: str, schema_file: str) -> bytes:
+def _git_schema_contents(project_directory: Path, ref: str, schema_file: str) -> bytes:
+    """Read ``ref:schema_file`` (a repository-relative path) as a blob, without touching the working tree."""
     revision_path = f"{ref}:{schema_file}"
     try:
-        result = subprocess.run(
-            ["git", "show", "--format=", "--end-of-options", revision_path],
-            cwd=repository_root,
-            check=True,
-            capture_output=True,
-        )
+        result = _run_git(["cat-file", "blob", "--end-of-options", revision_path], project_directory)
     except (OSError, subprocess.CalledProcessError) as error:
         detail = ""
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:

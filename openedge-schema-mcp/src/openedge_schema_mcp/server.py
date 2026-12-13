@@ -13,12 +13,18 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from .schema import SchemaCatalog, table_details
-from .schema_diff import compare_schema_versions as _compare_schema_versions
+from .schema_diff import compare_schema_files as _compare_schema_files
+from .schema_diff import compare_schema_refs as _compare_schema_refs
 
 mcp = MCPServer("OpenEdge Schema", version=package_version("openedge-schema-mcp"))
 
 
 _catalogs: dict[Path, SchemaCatalog] = {}
+
+
+def allow_schema_files_outside_project() -> bool:
+    """Whether OPENEDGE_SCHEMA_ALLOW_OUTSIDE_PROJECT lets compare_schema_files read .df files outside the project."""
+    return os.environ.get("OPENEDGE_SCHEMA_ALLOW_OUTSIDE_PROJECT", "").strip().casefold() in {"1", "true", "yes"}
 
 
 def catalog() -> SchemaCatalog:
@@ -229,32 +235,88 @@ def search_schema(
     return matches
 
 
-@mcp.tool()
-def compare_schema_versions(
-    base_schema_file: str | None = None,
-    target_schema_file: str | None = None,
-    base_ref: str | None = None,
-    target_ref: str | None = None,
-    schema_file: str | None = None,
-    database: str | None = None,
-    include_delta_df: bool = False,
-    renames: list[str] | None = None,
-    unique_index_mode: str = "inactive",
-) -> dict[str, object]:
-    """Compare two .df files or compare one workspace schema file across Git refs.
+_CompareDatabase = Annotated[
+    str | None,
+    Field(description="Database name used in the response. Defaults to the file name of the target .df."),
+]
+_IncludeDeltaDf = Annotated[
+    bool,
+    Field(
+        description="Also return the Data Administration delta .df (as text in delta_df) that turns base into target."
+    ),
+]
+_Renames = Annotated[
+    list[str] | None,
+    Field(
+        description=(
+            'Incremental-dump rename entries: "T,old,new", "F,table,old,new" (table as named in the target) '
+            'or "S,old,new". Without an entry, an object missing from the target is dropped.'
+        )
+    ),
+]
+_UniqueIndexMode = Annotated[
+    Literal["inactive", "active"],
+    Field(
+        description=(
+            "Whether new unique indexes on existing tables are created inactive "
+            "(then proutil -C idxbuild is required) or active."
+        )
+    ),
+]
 
-    Matching and the optional delta .df follow the OpenEdge incremental dump (prodict/dump/_dmpincr.p).
-    renames uses the incremental dump rename-file format: "T,old,new", "F,table,old,new"
-    (table as named in the target) or "S,old,new"; without an entry a missing object is dropped.
-    unique_index_mode ("inactive" or "active") sets whether new unique indexes on existing tables
-    are created inactive, which then requires proutil -C idxbuild.
+
+@mcp.tool(annotations=READ_ONLY)
+def compare_schema_files(
+    base_schema_file: Annotated[
+        str, Field(description="Base (old) .df file inside the project directory; a relative path is relative to it.")
+    ],
+    target_schema_file: Annotated[
+        str, Field(description="Target (new) .df file inside the project directory; a relative path is relative to it.")
+    ],
+    database: _CompareDatabase = None,
+    include_delta_df: _IncludeDeltaDf = False,
+    renames: _Renames = None,
+    unique_index_mode: _UniqueIndexMode = "inactive",
+) -> dict[str, object]:
+    """Compare two .df schema files and classify the changes; optionally return a delta .df.
+
+    Matching and the delta follow the OpenEdge incremental dump (prodict/dump/_dmpincr.p).
     """
-    return _compare_schema_versions(
+    return _compare_schema_files(
         base_schema_file,
         target_schema_file,
+        catalog().project_file.parent,
+        database,
+        include_delta_df,
+        renames,
+        unique_index_mode,
+        allow_schema_files_outside_project(),
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def compare_schema_refs(
+    base_ref: Annotated[str, Field(description="Git ref (branch, tag or commit) of the base (old) schema.")],
+    target_ref: Annotated[str, Field(description="Git ref (branch, tag or commit) of the target (new) schema.")],
+    schema_file: Annotated[
+        str,
+        Field(description="The .df file to compare, relative to the project directory (no absolute path, no '..')."),
+    ],
+    database: _CompareDatabase = None,
+    include_delta_df: _IncludeDeltaDf = False,
+    renames: _Renames = None,
+    unique_index_mode: _UniqueIndexMode = "inactive",
+) -> dict[str, object]:
+    """Compare one .df schema file across two Git refs and classify the changes; optionally return a delta .df.
+
+    Reads the file from the Git repository that contains openedge-project.json, without changing the working
+    tree. Matching and the delta follow the OpenEdge incremental dump (prodict/dump/_dmpincr.p).
+    """
+    return _compare_schema_refs(
         base_ref,
         target_ref,
         schema_file,
+        catalog().project_file.parent,
         database,
         include_delta_df,
         renames,
