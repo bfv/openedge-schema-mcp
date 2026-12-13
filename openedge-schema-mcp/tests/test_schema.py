@@ -7,7 +7,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from openedge_schema_mcp.schema import SchemaCatalog, parse_df
+from openedge_schema_mcp.schema import Field, SchemaCatalog, Trigger, parse_df, schema_details
 
 
 REPOSITORY_ROOT = Path(__file__).parents[2]
@@ -438,6 +438,31 @@ class SchemaCatalogTests(unittest.TestCase):
 
             self.assertEqual(2, parse.call_count)
             self.assertEqual(["First", "Second"], [table.name for table in changed.tables.values()])
+
+
+class SchemaDetailsTests(unittest.TestCase):
+    def test_leaves_out_unset_and_default_attributes(self) -> None:
+        field = Field(name="Name", table="Customer", data_type="character", format="x(30)", mandatory=True)
+
+        self.assertEqual(
+            {"name": "Name", "table": "Customer", "data_type": "character", "format": "x(30)", "mandatory": True},
+            schema_details(field),
+        )
+
+    def test_compacts_nested_dataclasses(self) -> None:
+        field = Field(name="Name", table="Customer", data_type="character")
+        field.triggers.append(Trigger(event="ASSIGN", procedure="trg/name.p"))
+
+        self.assertEqual([{"event": "ASSIGN", "procedure": "trg/name.p"}], schema_details(field)["triggers"])
+
+    def test_include_defaults_returns_every_attribute(self) -> None:
+        field = Field(name="Name", table="Customer", data_type="character")
+
+        details = schema_details(field, include_defaults=True)
+
+        self.assertEqual("*", details["can_read"])
+        self.assertIsNone(details["label"])
+        self.assertEqual([], details["triggers"])
 
 
 class RelationshipLookupTests(unittest.TestCase):

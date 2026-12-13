@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import tempfile
 import unittest
@@ -69,6 +70,78 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(str(outside.resolve()), result["source"]["target"])
 
 
+class ToolOutputTests(unittest.TestCase):
+    def setUp(self) -> None:
+        environment = patch.dict(os.environ, {"OPENEDGE_PROJECT_FILE": str(PROJECT_FILE)})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_describe_table_leaves_out_defaults_unless_asked(self) -> None:
+        compact = server.describe_table("sports2020", "Customer")
+        full = server.describe_table("sports2020", "Customer", include_defaults=True)
+
+        cust_num = next(field for field in compact["fields"] if field["name"] == "CustNum")
+        self.assertEqual("integer", cust_num["data_type"])
+        self.assertNotIn("can_read", cust_num)
+        self.assertNotIn("extent", cust_num)
+        self.assertNotIn("triggers", cust_num)
+        self.assertNotIn("lob_area", cust_num)
+        self.assertNotIn("can_create", compact)
+        full_cust_num = next(field for field in full["fields"] if field["name"] == "CustNum")
+        self.assertEqual("*", full_cust_num["can_read"])
+        self.assertEqual(0, full_cust_num["extent"])
+        self.assertIsNone(full_cust_num["lob_area"])
+        self.assertEqual("*", full["can_create"])
+        self.assertLess(len(json.dumps(compact)), len(json.dumps(full)) / 2)
+
+    def test_index_output_keeps_non_default_attributes(self) -> None:
+        indexes = {index["name"]: index for index in server.list_indexes("sports2020", "Customer")}
+
+        self.assertTrue(indexes["CustNum"]["primary"])
+        self.assertTrue(indexes["CustNum"]["unique"])
+        self.assertNotIn("active", indexes["CustNum"])
+        self.assertNotIn("word", indexes["CustNum"])
+        self.assertEqual([{"name": "Comments"}], indexes["Comments"]["components"])
+        self.assertTrue(indexes["Comments"]["word"])
+
+    def test_table_context_leaves_out_defaults_unless_asked(self) -> None:
+        compact = server.get_table_context("sports2020", "Order", include_related_fields=True)
+        full = server.get_table_context("sports2020", "Order", include_related_fields=True, include_defaults=True)
+
+        self.assertNotIn("can_read", compact["fields"][0])
+        self.assertNotIn("can_read", compact["related_tables"][0]["fields"][0])
+        self.assertNotIn("active", compact["indexes"][0])
+        self.assertEqual("*", full["fields"][0]["can_read"])
+        self.assertEqual("*", full["related_tables"][0]["fields"][0]["can_read"])
+        self.assertIs(True, full["indexes"][0]["active"])
+
+    def test_list_and_search_tools_are_limited_and_report_truncation(self) -> None:
+        calls = {
+            "list_tables": lambda limit: server.list_tables("sports2020", limit=limit),
+            "find_field": lambda limit: server.find_field("sports2020", "Num", limit=limit),
+            "search_schema": lambda limit: server.search_schema("sports2020", "name", limit=limit),
+            "suggest_relationships": lambda limit: server.suggest_relationships("sports2020", limit=limit),
+        }
+        for name, call in calls.items():
+            with self.subTest(tool=name):
+                everything = call(10_000)
+                self.assertFalse(everything["truncated"])
+                self.assertGreater(len(everything["items"]), 2)
+                limited = call(2)
+                self.assertTrue(limited["truncated"])
+                self.assertEqual(everything["items"][:2], limited["items"])
+                exact = call(len(everything["items"]))
+                self.assertFalse(exact["truncated"])
+
+    def test_list_items_leave_out_unset_values(self) -> None:
+        tables = server.list_tables("sports2020", limit=10_000)["items"]
+        fields = server.find_field("sports2020", "", limit=10_000)["items"]
+
+        self.assertTrue(all(value is not None for item in tables + fields for value in item.values()))
+        self.assertTrue(any("label" not in field for field in fields))
+        self.assertTrue(any("validation_expression" not in field for field in fields))
+
+
 class ToolSchemaTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -116,6 +189,10 @@ class ToolSchemaTests(unittest.TestCase):
             "get_table_context": ["relationship_depth", "max_related_tables"],
             "get_related_tables": ["depth"],
             "find_relationship_path": ["max_depth"],
+            "list_tables": ["limit"],
+            "find_field": ["limit"],
+            "search_schema": ["limit"],
+            "suggest_relationships": ["limit"],
         }
         for tool_name, parameters in bounded.items():
             for parameter in parameters:
@@ -123,6 +200,15 @@ class ToolSchemaTests(unittest.TestCase):
                     schema = self.tools[tool_name].input_schema["properties"][parameter]
                     self.assertEqual(1, schema["minimum"])
                     self.assertTrue(schema["description"])
+                    if parameter == "limit":
+                        self.assertEqual(100, schema["default"])
+
+    def test_detail_tools_offer_include_defaults(self) -> None:
+        for tool_name in ("describe_table", "get_table_context"):
+            with self.subTest(tool=tool_name):
+                schema = self.tools[tool_name].input_schema["properties"]["include_defaults"]
+                self.assertEqual("boolean", schema["type"])
+                self.assertIs(False, schema["default"])
 
     def test_parameters_have_descriptions(self) -> None:
         for name, tool in self.tools.items():

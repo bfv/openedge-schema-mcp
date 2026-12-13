@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 from dataclasses import asdict
 from importlib.metadata import version as package_version
 from pathlib import Path
@@ -12,7 +13,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .schema import SchemaCatalog, table_details
+from .schema import SchemaCatalog, schema_details, table_details
 from .schema_diff import compare_schema_files as _compare_schema_files
 from .schema_diff import compare_schema_refs as _compare_schema_refs
 
@@ -44,6 +45,37 @@ Table = Annotated[str, Field(description="Table name (case-insensitive).")]
 OptionalTable = Annotated[str | None, Field(description="Optional table name (case-insensitive) to filter on.")]
 Direction = Literal["both", "outgoing", "incoming"]
 Cardinality = Literal["many-to-one", "one-to-one", "many-to-many"]
+Limit = Annotated[
+    int,
+    Field(ge=1, description="Maximum number of items to return; truncated is true when more matched."),
+]
+IncludeDefaults = Annotated[
+    bool,
+    Field(
+        description=(
+            'Also return attributes that are unset or at their default (such as can_read "*" or '
+            "mandatory false); by default they are left out."
+        )
+    ),
+]
+DEFAULT_LIMIT = 100
+
+
+def limited(items: Iterable[dict[str, object]], limit: int) -> dict[str, object]:
+    """Return at most ``limit`` items as ``{"items": [...], "truncated": bool}``."""
+    selected: list[dict[str, object]] = []
+    truncated = False
+    for item in items:
+        if len(selected) == limit:
+            truncated = True
+            break
+        selected.append(item)
+    return {"items": selected, "truncated": truncated}
+
+
+def without_none(item: dict[str, object]) -> dict[str, object]:
+    """Leave out keys whose value is None, so list items only carry what is set."""
+    return {key: value for key, value in item.items() if value is not None}
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -58,21 +90,31 @@ def list_tables(
     pattern: Annotated[
         str | None, Field(description="Case-insensitive fragment of the table name; omit to list all tables.")
     ] = None,
-) -> list[dict[str, str | None]]:
-    """List tables and descriptions, optionally filtering by a case-insensitive name fragment."""
+    limit: Limit = DEFAULT_LIMIT,
+) -> dict[str, object]:
+    """List tables and descriptions, optionally filtering by a case-insensitive name fragment.
+
+    Returns {"items": [...], "truncated": bool}; a table without a description has no description key.
+    """
     schema = catalog().schema(database)
     needle = pattern.casefold() if pattern else ""
-    return [
-        {"name": table.name, "description": table.description}
-        for table in schema.tables.values()
-        if needle in table.name.casefold()
-    ]
+    return limited(
+        (
+            without_none({"name": table.name, "description": table.description})
+            for table in schema.tables.values()
+            if needle in table.name.casefold()
+        ),
+        limit,
+    )
 
 
 @mcp.tool(annotations=READ_ONLY)
-def describe_table(database: Database, table: Table) -> dict[str, object]:
-    """Return fields, indexes, and triggers for one table."""
-    return table_details(catalog().schema(database).table(table))
+def describe_table(database: Database, table: Table, include_defaults: IncludeDefaults = False) -> dict[str, object]:
+    """Return fields, indexes, and triggers for one table.
+
+    Attributes that are unset or at their default are left out unless include_defaults is true.
+    """
+    return table_details(catalog().schema(database).table(table), include_defaults)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -86,14 +128,19 @@ def get_table_context(
         bool, Field(description="Include all fields of each related table, not only its relationship and key fields.")
     ] = False,
     max_related_tables: Annotated[int, Field(ge=1, description="Maximum number of related tables to return.")] = 20,
+    include_defaults: IncludeDefaults = False,
 ) -> dict[str, object]:
-    """Return schema details and bounded configured-relationship context for one table."""
+    """Return schema details and bounded configured-relationship context for one table.
+
+    Field and index attributes that are unset or at their default are left out unless include_defaults is true.
+    """
     return catalog().table_context(
         database,
         table,
         relationship_depth,
         include_related_fields,
         max_related_tables,
+        include_defaults,
     )
 
 
@@ -102,29 +149,38 @@ def find_field(
     database: Database,
     field: Annotated[str, Field(description="Case-insensitive fragment of the field name.")],
     table: OptionalTable = None,
-) -> list[dict[str, object]]:
-    """Find fields by case-insensitive name, optionally within one table."""
+    limit: Limit = DEFAULT_LIMIT,
+) -> dict[str, object]:
+    """Find fields by case-insensitive name, optionally within one table.
+
+    Returns {"items": [...], "truncated": bool}; label and validation_expression are left out when unset.
+    """
     schema = catalog().schema(database)
     tables = [schema.table(table)] if table else schema.tables.values()
     needle = field.casefold()
-    return [
-        {
-            "table": current_table.name,
-            "field": field_definition.name,
-            "data_type": field_definition.data_type,
-            "label": field_definition.label,
-            "validation_expression": field_definition.validation_expression,
-        }
-        for current_table in tables
-        for field_definition in current_table.fields
-        if needle in field_definition.name.casefold()
-    ]
+    return limited(
+        (
+            without_none(
+                {
+                    "table": current_table.name,
+                    "field": field_definition.name,
+                    "data_type": field_definition.data_type,
+                    "label": field_definition.label,
+                    "validation_expression": field_definition.validation_expression,
+                }
+            )
+            for current_table in tables
+            for field_definition in current_table.fields
+            if needle in field_definition.name.casefold()
+        ),
+        limit,
+    )
 
 
 @mcp.tool(annotations=READ_ONLY)
 def list_indexes(database: Database, table: Table) -> list[dict[str, object]]:
-    """List indexes and ordered fields for a table."""
-    return [asdict(index) for index in catalog().schema(database).table(table).indexes]
+    """List indexes and ordered fields for a table; attributes at their default are left out."""
+    return [schema_details(index) for index in catalog().schema(database).table(table).indexes]
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -169,9 +225,14 @@ def find_relationship_path(
 
 
 @mcp.tool(annotations=READ_ONLY)
-def suggest_relationships(database: Database, table: OptionalTable = None) -> list[dict[str, object]]:
-    """Suggest local relationship candidates; review them before adding configuration."""
-    return catalog().suggested_relationships(database, table)
+def suggest_relationships(
+    database: Database, table: OptionalTable = None, limit: Limit = DEFAULT_LIMIT
+) -> dict[str, object]:
+    """Suggest local relationship candidates; review them before adding configuration.
+
+    Returns {"items": [...], "truncated": bool}.
+    """
+    return limited(catalog().suggested_relationships(database, table), limit)
 
 
 @mcp.tool(
@@ -218,21 +279,27 @@ def search_schema(
     query: Annotated[
         str, Field(description="Case-insensitive text to find in table and field names, descriptions, labels and help.")
     ],
-) -> list[dict[str, str]]:
-    """Search table names, field names, descriptions, labels, and help text."""
+    limit: Limit = DEFAULT_LIMIT,
+) -> dict[str, object]:
+    """Search table names, field names, descriptions, labels, and help text.
+
+    Returns {"items": [...], "truncated": bool}.
+    """
     needle = query.casefold()
-    matches: list[dict[str, str]] = []
-    for table in catalog().schema(database).tables.values():
-        table_text = " ".join(filter(None, [table.name, table.description, table.dump_name])).casefold()
-        if needle in table_text:
-            matches.append({"kind": "table", "table": table.name, "name": table.name})
-        for field_definition in table.fields:
-            field_text = " ".join(
-                filter(None, [field_definition.name, field_definition.label, field_definition.help_text])
-            ).casefold()
-            if needle in field_text:
-                matches.append({"kind": "field", "table": table.name, "name": field_definition.name})
-    return matches
+
+    def matches() -> Iterable[dict[str, object]]:
+        for table in catalog().schema(database).tables.values():
+            table_text = " ".join(filter(None, [table.name, table.description, table.dump_name])).casefold()
+            if needle in table_text:
+                yield {"kind": "table", "table": table.name, "name": table.name}
+            for field_definition in table.fields:
+                field_text = " ".join(
+                    filter(None, [field_definition.name, field_definition.label, field_definition.help_text])
+                ).casefold()
+                if needle in field_text:
+                    yield {"kind": "field", "table": table.name, "name": field_definition.name}
+
+    return limited(matches(), limit)
 
 
 _CompareDatabase = Annotated[

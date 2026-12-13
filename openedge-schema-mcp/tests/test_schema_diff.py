@@ -122,6 +122,54 @@ class SchemaVersionDiffTests(unittest.TestCase):
         self.assertEqual(4, result["summary"]["additive_changes"])
         self.assertEqual(2, result["summary"]["potential_data_migrations"])
         self.assertEqual(6, result["summary"]["breaking_changes"])
+        # Only sections with changes carry lists and classification texts.
+        self.assertNotIn("renamed", customer["fields"])
+        self.assertNotIn("renamed_classification", customer["fields"])
+        self.assertNotIn("removed", customer["indexes"])
+        self.assertNotIn("removed_classification", customer["indexes"])
+        self.assertEqual(
+            {"added": ["CustomerEmail"], "modified": ["CustomerKey"]}, customer["indexes"]["primary_or_unique"]
+        )
+        self.assertNotIn("renamed", result["tables"])
+
+    def test_unchanged_schema_has_empty_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            schema_path = Path(directory) / "schema.df"
+            schema_path.write_text(BASE_SCHEMA, encoding="utf-8")
+
+            result = compare_schema_files(str(schema_path), str(schema_path), directory)
+
+        self.assertEqual({}, result["tables"])
+        self.assertEqual({}, result["sequences"])
+        self.assertEqual(
+            {"additive_changes": 0, "potential_data_migrations": 0, "breaking_changes": 0}, result["summary"]
+        )
+        self.assertNotIn("warnings", result)
+
+    def test_table_with_only_index_changes_has_no_fields_section(self) -> None:
+        target = BASE_SCHEMA.replace(
+            'ADD SEQUENCE "NextCustomer"',
+            'ADD INDEX "CustomerName" ON "Customer"\n  INDEX-FIELD "Name"\n\nADD SEQUENCE "NextCustomer"',
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "before.df").write_text(BASE_SCHEMA, encoding="utf-8")
+            (Path(directory) / "after.df").write_text(target, encoding="utf-8")
+
+            result = compare_schema_files("before.df", "after.df", directory)
+
+        self.assertEqual(
+            [
+                {
+                    "name": "Customer",
+                    "indexes": {
+                        "added": ["CustomerName"],
+                        "added_details": [{"name": "CustomerName", "classification": "additive"}],
+                    },
+                }
+            ],
+            result["tables"]["modified"],
+        )
+        self.assertEqual({}, result["sequences"])
 
     def test_generates_data_administration_delta_df(self) -> None:
         base_content = """ADD TABLE "logeven"

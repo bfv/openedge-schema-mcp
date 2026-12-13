@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import codecs
-from dataclasses import asdict, dataclass, field
+from dataclasses import MISSING, asdict, dataclass, field, fields as dataclass_fields, is_dataclass
 from pathlib import Path
 import json
 import os
@@ -280,8 +280,13 @@ class SchemaCatalog:
         relationship_depth: int = 1,
         include_related_fields: bool = False,
         max_related_tables: int = 20,
+        include_defaults: bool = False,
     ) -> dict[str, object]:
-        """Return bounded schema and configured-relationship context for one table."""
+        """Return bounded schema and configured-relationship context for one table.
+
+        Field and index details leave out attributes that are unset or at their default, unless
+        ``include_defaults`` is set (see ``schema_details``).
+        """
         if max_related_tables < 1:
             raise ValueError("max_related_tables must be at least 1.")
 
@@ -314,7 +319,7 @@ class SchemaCatalog:
                 ],
             }
             if include_related_fields:
-                details["fields"] = [asdict(field) for field in related_definition.fields]
+                details["fields"] = [schema_details(field, include_defaults) for field in related_definition.fields]
             related_tables.append(details)
 
         return {
@@ -324,8 +329,8 @@ class SchemaCatalog:
                 "description": table.description,
                 "dump_name": table.dump_name,
             },
-            "fields": [asdict(field) for field in table.fields],
-            "indexes": [asdict(index) for index in table.indexes],
+            "fields": [schema_details(field, include_defaults) for field in table.fields],
+            "indexes": [schema_details(index, include_defaults) for index in table.indexes],
             "relationships": [entry["relationship"] for entry in included_related],
             "related_tables": related_tables,
             "related_tables_truncated": len(related) > len(included_related),
@@ -1054,8 +1059,39 @@ def _property_text(item: Property) -> str:
     return f"{keyword} {item.text}"
 
 
-def table_details(table: Table) -> dict[str, object]:
-    return asdict(table)
+def table_details(table: Table, include_defaults: bool = False) -> dict[str, object]:
+    return schema_details(table, include_defaults)
+
+
+def schema_details(item: object, include_defaults: bool = False) -> dict[str, object]:
+    """Convert a schema dataclass (table, field, index, ...) to a dict for tool output.
+
+    Unless ``include_defaults`` is set, attributes that are ``None`` or equal to their dataclass
+    default (``can_read: "*"``, ``mandatory: false``, empty ``triggers``, ...) are left out, also in
+    nested dataclasses, so responses only carry what the .df actually sets. Attributes without a
+    default (such as ``name``) are always kept.
+    """
+    if include_defaults:
+        return asdict(item)
+    details: dict[str, object] = {}
+    for definition in dataclass_fields(item):
+        value = getattr(item, definition.name)
+        if value is None:
+            continue
+        if definition.default is not MISSING and value == definition.default:
+            continue
+        if definition.default_factory is not MISSING and value == definition.default_factory():
+            continue
+        details[definition.name] = _schema_value(value)
+    return details
+
+
+def _schema_value(value: object) -> object:
+    if is_dataclass(value) and not isinstance(value, type):
+        return schema_details(value)
+    if isinstance(value, list):
+        return [_schema_value(item) for item in value]
+    return value
 
 
 def relationship_details(relationship: Relationship) -> dict[str, object]:
