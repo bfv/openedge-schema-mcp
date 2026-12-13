@@ -17,22 +17,27 @@ An stdio MCP server that reads the `dbConnections` entries in an OpenEdge `opene
 - `suggest_relationships` (candidates to review before configuring)
 - `add_relationship` (validates and adds a relationship to the JSON catalog)
 - `search_schema`
-- `compare_schema_versions` (compares filesystem `.df` files or a workspace `.df` file across Git refs)
-
-`compare_schema_versions` accepts exactly one of these input sets:
+- `compare_schema_files` (compares two `.df` files)
+- `compare_schema_refs` (compares one `.df` file across two Git refs)
 
 ```text
-compare_schema_versions(
+compare_schema_files(
     base_schema_file="db/schema/before.df",
     target_schema_file="db/schema/current.df",
 )
-compare_schema_versions(
+compare_schema_refs(
     base_ref="main",
     target_ref="feature/customer-credit-limit",
     schema_file="db/schema/current.df",
 )
 ```
 
+Both tools are read-only. Relative paths are resolved against the directory of the project file,
+not the server's working directory. `compare_schema_files` only reads files inside that directory
+(after resolving symbolic links and `..`); set `OPENEDGE_SCHEMA_ALLOW_OUTSIDE_PROJECT=1` in the
+server environment to compare exports stored elsewhere. For `compare_schema_refs`, `schema_file`
+must be a relative `.df` path inside the project directory, and the Git repository is the one that
+contains the project file.
 Git comparisons read schema blobs directly from Git and do not change the working tree.
 The response groups table, field, index, and sequence changes and summarizes their
 additive, potential data-migration, and breaking classifications.
@@ -106,7 +111,9 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run:
 uv run --directory /path/to/openedge-schema-mcp openedge-schema-mcp
 ```
 
-The server finds `openedge-project.json` from the current directory. Set `OPENEDGE_PROJECT_FILE` to use another project file.
+Set `OPENEDGE_PROJECT_FILE` to the path of the project's `openedge-project.json`. Without it, the server reads
+`openedge-project.json` from its working directory, which `uv run --directory` sets to the tool directory,
+so MCP client configurations (such as [mcp.json.example](mcp.json.example)) should always set it.
 
 ## Configure VS Code
 
