@@ -18,9 +18,11 @@ class ServerTests(unittest.TestCase):
         self.assertIsInstance(mcp, MCPServer)
 
     def test_tool_calls_share_one_catalog_and_parsed_schema(self) -> None:
-        with patch.dict(os.environ, {"OPENEDGE_PROJECT_FILE": str(PROJECT_FILE)}), patch.dict(
-            server._catalogs, clear=True
-        ), patch("openedge_schema_mcp.schema.parse_df", wraps=parse_df) as parse:
+        with (
+            patch.dict(os.environ, {"OPENEDGE_PROJECT_FILE": str(PROJECT_FILE)}),
+            patch.dict(server._catalogs, clear=True),
+            patch("openedge_schema_mcp.schema.parse_df", wraps=parse_df) as parse,
+        ):
             self.assertIs(server.catalog(), server.catalog())
             server.list_tables("sports2020")
             server.describe_table("sports2020", "Customer")

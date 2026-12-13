@@ -8,7 +8,7 @@ from openedge_schema_mcp.schema import DatabaseSchema, parse_df_contents
 from openedge_schema_mcp.schema_diff import compare_schema_versions
 
 
-BASE_SCHEMA = '''ADD TABLE "Customer"
+BASE_SCHEMA = """ADD TABLE "Customer"
   DESCRIPTION "Customers"
 
 ADD TABLE "LegacyTable"
@@ -37,9 +37,9 @@ ADD SEQUENCE "NextCustomer"
 ADD SEQUENCE "NextLegacy"
   INITIAL 1
   INCREMENT 1
-'''
+"""
 
-TARGET_SCHEMA = '''ADD TABLE "Customer"
+TARGET_SCHEMA = """ADD TABLE "Customer"
   DESCRIPTION "Customers"
 
 ADD TABLE "NewTable"
@@ -77,7 +77,7 @@ ADD SEQUENCE "NextCustomer"
 ADD SEQUENCE "NextOrder"
   INITIAL 1
   INCREMENT 1
-'''
+"""
 
 
 class SchemaVersionDiffTests(unittest.TestCase):
@@ -95,28 +95,20 @@ class SchemaVersionDiffTests(unittest.TestCase):
         self.assertEqual("after", result["database"])
         customer = result["tables"]["modified"][0]
         changed_field = next(field for field in customer["fields"]["modified"] if field["name"] == "CustNum")
-        self.assertEqual(
-            {"from": "integer", "to": "decimal"}, changed_field["changes"]["data_type"]
-        )
+        self.assertEqual({"from": "integer", "to": "decimal"}, changed_field["changes"]["data_type"])
         self.assertEqual("breaking", changed_field["classification"])
         self.assertEqual(["PreferredLanguage"], customer["fields"]["added"])
         self.assertEqual(["Obsolete"], customer["fields"]["removed"])
         self.assertEqual("breaking", customer["fields"]["removed_classification"])
         self.assertEqual(
             "potential_data_migration",
-            next(field for field in customer["fields"]["modified"] if field["name"] == "Address")[
-                "classification"
-            ],
+            next(field for field in customer["fields"]["modified"] if field["name"] == "Address")["classification"],
         )
         self.assertEqual(
             "potential_data_migration",
-            next(field for field in customer["fields"]["modified"] if field["name"] == "Name")[
-                "classification"
-            ],
+            next(field for field in customer["fields"]["modified"] if field["name"] == "Name")["classification"],
         )
-        self.assertEqual(
-            ["CustomerEmail", "CustomerName"], customer["indexes"]["added"]
-        )
+        self.assertEqual(["CustomerEmail", "CustomerName"], customer["indexes"]["added"])
         self.assertEqual(["CustomerEmail"], customer["indexes"]["primary_or_unique"]["added"])
         self.assertEqual(["LegacyTable"], result["tables"]["removed"])
         self.assertEqual(["NewTable"], result["tables"]["added"])
@@ -129,7 +121,7 @@ class SchemaVersionDiffTests(unittest.TestCase):
         self.assertEqual(6, result["summary"]["breaking_changes"])
 
     def test_generates_data_administration_delta_df(self) -> None:
-        base_content = '''ADD TABLE "logeven"
+        base_content = """ADD TABLE "logeven"
 
 ADD TABLE "removed_table"
 
@@ -150,8 +142,8 @@ ADD SEQUENCE "old_sequence"
 ADD SEQUENCE "current_sequence"
   INITIAL 1
   INCREMENT 1
-'''
-        target_content = '''ADD TABLE "aatest"
+"""
+        target_content = """ADD TABLE "aatest"
   AREA "Overig256"
   FROZEN
   DUMP-NAME "aatest"
@@ -188,7 +180,7 @@ ADD SEQUENCE "new_sequence"
 ADD SEQUENCE "current_sequence"
   INITIAL 1
   INCREMENT 5
-'''
+"""
         with tempfile.TemporaryDirectory() as directory:
             base_path = Path(directory) / "before.df"
             target_path = Path(directory) / "after.df"
@@ -196,9 +188,7 @@ ADD SEQUENCE "current_sequence"
             base_path.write_bytes(base_content.replace("\n", "\r\n").encode("utf-8"))
             target_path.write_bytes(target_content.replace("\n", "\r\n").encode("utf-8"))
 
-            result = compare_schema_versions(
-                str(base_path), str(target_path), include_delta_df=True
-            )
+            result = compare_schema_versions(str(base_path), str(target_path), include_delta_df=True)
 
         delta_df = result["delta_df"]
         self.assertIsInstance(delta_df, str)
@@ -266,9 +256,7 @@ ADD SEQUENCE "current_sequence"
             original_directory = Path.cwd()
             try:
                 os.chdir(root)
-                result = compare_schema_versions(
-                    base_ref=base_ref, target_ref=target_ref, schema_file="db/schema.df"
-                )
+                result = compare_schema_versions(base_ref=base_ref, target_ref=target_ref, schema_file="db/schema.df")
             finally:
                 os.chdir(original_directory)
             after_status = subprocess.run(
@@ -349,7 +337,10 @@ def _snapshot(schema: DatabaseSchema) -> dict[str, object]:
                     index.unique,
                     index.primary,
                     index.word,
-                    [(component.name.casefold(), component.ascending, component.abbreviated) for component in index.components],
+                    [
+                        (component.name.casefold(), component.ascending, component.abbreviated)
+                        for component in index.components
+                    ],
                 )
                 for index in table.indexes
             },
@@ -373,7 +364,7 @@ class IncrementalDumpTests(unittest.TestCase):
         return delta_df
 
     def test_renames_from_rename_definitions_keep_data(self) -> None:
-        base = '''ADD TABLE "Client"
+        base = """ADD TABLE "Client"
 
 ADD FIELD "Nr" OF "Client" AS integer
   FORMAT ">>>9"
@@ -392,10 +383,13 @@ ADD SEQUENCE "NextClient"
   INITIAL 1
   INCREMENT 1
   CYCLE-ON-LIMIT no
-'''
-        target = base.replace('"Client"', '"Customer"').replace('"Naam"', '"Name"').replace(
-            '"ClientNr"', '"CustomerNum"'
-        ).replace('"NextClient"', '"NextCustomer"')
+"""
+        target = (
+            base.replace('"Client"', '"Customer"')
+            .replace('"Naam"', '"Name"')
+            .replace('"ClientNr"', '"CustomerNum"')
+            .replace('"NextClient"', '"NextCustomer"')
+        )
 
         delta_df = self.assert_delta_reproduces_target(
             base, target, renames=["T,Client,Customer", "F,Customer,Naam,Name", "S,NextClient,NextCustomer"]
@@ -410,9 +404,7 @@ ADD SEQUENCE "NextClient"
         self.assertIn('RENAME SEQUENCE "NextClient" TO "NextCustomer"', delta_df)
         self.assertNotIn("DROP", delta_df)
         self.assertEqual([{"from": "Client", "to": "Customer"}], result["tables"]["renamed"])
-        self.assertEqual(
-            [{"from": "Naam", "to": "Name"}], result["tables"]["modified"][0]["fields"]["renamed"]
-        )
+        self.assertEqual([{"from": "Naam", "to": "Name"}], result["tables"]["modified"][0]["fields"]["renamed"])
 
     def test_without_rename_definitions_missing_objects_are_dropped(self) -> None:
         base = 'ADD TABLE "T"\n\nADD FIELD "old" OF "T" AS character\n  FORMAT "x(8)"\n  INITIAL ""\n'
@@ -437,7 +429,7 @@ ADD SEQUENCE "NextClient"
         self.assertEqual("breaking", field["classification"])
 
     def test_type_change_of_indexed_field_renames_it_out_of_the_way(self) -> None:
-        base = '''ADD TABLE "T"
+        base = """ADD TABLE "T"
 
 ADD FIELD "code" OF "T" AS integer
   FORMAT ">>9"
@@ -447,7 +439,7 @@ ADD INDEX "Code" ON "T"
   UNIQUE
   PRIMARY
   INDEX-FIELD "code" ASCENDING
-'''
+"""
         target = base.replace("AS integer", "AS character").replace('">>9"', '"x(3)"').replace('"0"', '""')
 
         delta_df = self.assert_delta_reproduces_target(base, target)
@@ -477,7 +469,9 @@ ADD INDEX "Code" ON "T"
         self.assertIn('ADD INDEX "Code" ON "T"', delta_df)
 
     def test_multiline_and_quoted_values_are_written_correctly(self) -> None:
-        base = 'ADD TABLE "T"\n  DESCRIPTION "old"\n\nADD FIELD "a" OF "T" AS character\n  FORMAT "x(8)"\n  INITIAL ""\n'
+        base = (
+            'ADD TABLE "T"\n  DESCRIPTION "old"\n\nADD FIELD "a" OF "T" AS character\n  FORMAT "x(8)"\n  INITIAL ""\n'
+        )
         target = (
             'ADD TABLE "T"\n  DESCRIPTION "line one\nline two"\n\n'
             'ADD FIELD "a" OF "T" AS character\n  FORMAT "x(8)"\n  INITIAL ""\n  VALEXP "a <> """""\n'
@@ -502,10 +496,9 @@ ADD INDEX "Code" ON "T"
         sports = (Path(__file__).parents[2] / "examples" / "sports2020.df").read_text(encoding="utf-8")
         definitions = sports.split("\n.\nPSC", 1)[0] + "\n"
         target = (
-            definitions.replace(
-                'NON-US field."\n  FORMAT "x(20)"', 'NON-US field."\n  FORMAT "x(30)"', 1
+            definitions.replace('NON-US field."\n  FORMAT "x(20)"', 'NON-US field."\n  FORMAT "x(30)"', 1).replace(
+                "  INCREMENT 5\n", "  INCREMENT 10\n", 1
             )
-            .replace('  INCREMENT 5\n', '  INCREMENT 10\n', 1)
             + 'ADD TABLE "Audit"\n  AREA "Data Area"\n  DUMP-NAME "audit"\n\n'
             'ADD FIELD "AuditId" OF "Audit" AS int64\n  FORMAT "->,>>>,>>9"\n  INITIAL "0"\n  POSITION 2\n  ORDER 10\n\n'
             'ADD INDEX "AuditId" ON "Audit"\n  AREA "Index Area"\n  UNIQUE\n  PRIMARY\n  INDEX-FIELD "AuditId" ASCENDING\n'

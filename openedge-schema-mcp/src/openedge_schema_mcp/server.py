@@ -102,9 +102,7 @@ def list_sequences(database: str) -> list[dict[str, object]]:
 
 
 @mcp.tool()
-def find_relationships(
-    database: str, table: str | None = None, direction: str = "both"
-) -> list[dict[str, object]]:
+def find_relationships(database: str, table: str | None = None, direction: str = "both") -> list[dict[str, object]]:
     """Find configured table relationships, optionally filtered by table and direction."""
     return catalog().relationships(database, table, direction)
 

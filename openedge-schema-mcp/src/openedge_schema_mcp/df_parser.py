@@ -283,9 +283,7 @@ def _read_properties(statement: Statement, tokens: list[Token]) -> None:
             continue
         argument = tokens[position + 1] if position + 1 < len(tokens) else None
         value = argument.value if argument is not None else None
-        statement.properties.append(
-            Property(keyword, value, [argument] if argument is not None else [], negated)
-        )
+        statement.properties.append(Property(keyword, value, [argument] if argument is not None else [], negated))
         position += 2
 
 
