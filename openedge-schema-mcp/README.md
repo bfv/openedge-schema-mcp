@@ -117,7 +117,15 @@ After the container has opened, run the tests from the integrated terminal:
 
 ```sh
 cd openedge-schema-mcp
-uv run --extra dev pytest
+uv run pytest
+```
+
+Lint, format check and type check, as in CI:
+
+```sh
+uv run ruff check
+uv run ruff format --check
+uv run mypy
 ```
 
 ## Run locally
@@ -139,5 +147,5 @@ Merge [mcp.json.example](mcp.json.example) into the local `.vscode/mcp.json`. Th
 Run the tests with:
 
 ```sh
-uv run --directory /path/to/openedge-schema-mcp --extra dev pytest
+uv run --directory /path/to/openedge-schema-mcp pytest
 ```
