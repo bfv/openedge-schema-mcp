@@ -1068,35 +1068,46 @@ def _diff_result(plan: _IncrementalDump, database: str, source: dict[str, str]) 
         )
         count("potential_data_migration")
 
-    tables: dict[str, object] = {
-        "added": [table.name for table in plan.added_tables],
-        "removed": [table.name for table in plan.removed_tables],
-        "renamed": renamed_tables,
-        "modified": modified_tables,
-        "added_classification": "additive",
-    }
+    tables = _section(
+        added=[table.name for table in plan.added_tables],
+        removed=[table.name for table in plan.removed_tables],
+        renamed=renamed_tables,
+        modified=modified_tables,
+    )
+    if plan.added_tables:
+        tables["added_classification"] = "additive"
     if plan.removed_tables:
         tables["removed_classification"] = "breaking"
         tables["removed_reason"] = "Removing a table can break consumers of its schema and discards its data."
     if renamed_tables:
         tables["renamed_classification"] = "breaking"
         tables["renamed_reason"] = "Renaming a table keeps its data but breaks code that uses the old name."
-    return {
+    sequences = _section(
+        added=[item.name for item in plan.added_sequences],
+        removed=[item.name for item in plan.removed_sequences],
+        renamed=[{"from": old.name, "to": new.name} for old, new in plan.renamed_sequences],
+        modified=sequence_changes,
+    )
+    if plan.added_sequences:
+        sequences["added_classification"] = "additive"
+    if plan.removed_sequences:
+        sequences["removed_classification"] = "breaking"
+        sequences["removed_reason"] = "Removing a sequence can break code that requests its values."
+    result: dict[str, object] = {
         "database": database,
         "source": source,
         "tables": tables,
-        "sequences": {
-            "added": [item.name for item in plan.added_sequences],
-            "removed": [item.name for item in plan.removed_sequences],
-            "renamed": [{"from": old.name, "to": new.name} for old, new in plan.renamed_sequences],
-            "modified": sequence_changes,
-            "added_classification": "additive",
-            "removed_classification": "breaking",
-            "removed_reason": "Removing a sequence can break code that requests its values.",
-        },
+        "sequences": sequences,
         "summary": summary,
-        "warnings": plan.warnings,
     }
+    if plan.warnings:
+        result["warnings"] = plan.warnings
+    return result
+
+
+def _section(**entries: list) -> dict[str, object]:
+    """Keep only the non-empty change lists of a result section, so unchanged parts add no output."""
+    return {key: value for key, value in entries.items() if value}
 
 
 def _table_change_result(change: _TableChange, count) -> dict[str, object] | None:
@@ -1140,12 +1151,12 @@ def _table_change_result(change: _TableChange, count) -> dict[str, object] | Non
         or change.renamed
     ):
         return None
-    fields_result: dict[str, object] = {
-        "added": [item.name for item in added_fields],
-        "removed": [item.name for item in removed_fields],
-        "renamed": renamed_fields,
-        "modified": modified_fields,
-        "added_details": [
+    fields_result = _section(
+        added=[item.name for item in added_fields],
+        removed=[item.name for item in removed_fields],
+        renamed=renamed_fields,
+        modified=modified_fields,
+        added_details=[
             {
                 "name": item.name,
                 "classification": "potential_data_migration" if item.mandatory else "additive",
@@ -1157,14 +1168,18 @@ def _table_change_result(change: _TableChange, count) -> dict[str, object] | Non
             }
             for item in added_fields
         ],
-    }
+    )
     if removed_fields:
         fields_result["removed_classification"] = "breaking"
         fields_result["removed_reason"] = "Removing a field can break consumers and discard stored data."
     if renamed_fields:
         fields_result["renamed_classification"] = "breaking"
         fields_result["renamed_reason"] = "Renaming a field keeps its data but breaks code that uses the old name."
-    result: dict[str, object] = {"name": change.new.name, "fields": fields_result, "indexes": index_result}
+    result: dict[str, object] = {"name": change.new.name}
+    if fields_result:
+        result["fields"] = fields_result
+    if index_result:
+        result["indexes"] = index_result
     if change.renamed:
         result["renamed_from"] = change.old.name
     if table_changes:
@@ -1238,34 +1253,36 @@ def _index_result(change: _TableChange, count) -> tuple[dict[str, object], bool]
         changes = _index_changes(item.old, item.new, change.old, change.new)
         classification = "breaking" if key and item.recreated else "potential_data_migration"
         count(classification)
-        modified_result.append(
-            {
-                "name": item.name,
-                "recreated": item.recreated,
-                "changes": changes,
-                "classification": classification,
-                "reason": (
-                    "Changing a primary or unique index can invalidate keys or dependent data."
-                    if classification == "breaking"
-                    else "Changing an index definition can affect validation and query behavior."
-                ),
-            }
+        entry: dict[str, object] = {"name": item.name}
+        if item.recreated:
+            entry["recreated"] = True
+        entry["changes"] = changes
+        entry["classification"] = classification
+        entry["reason"] = (
+            "Changing a primary or unique index can invalidate keys or dependent data."
+            if classification == "breaking"
+            else "Changing an index definition can affect validation and query behavior."
         )
-    result: dict[str, object] = {
-        "added": [item.name for item in added],
-        "removed": [item.name for item in removed],
-        "renamed": renamed_result,
-        "modified": modified_result,
-        "added_details": added_details,
-        "removed_classification": "breaking",
-        "removed_reason": "Removing an index can break consumers or remove a key constraint.",
-        "primary_changed": change.primary_changed,
-        "primary_or_unique": {
-            "added": [item.name for item in added if is_key(item.new)],
-            "removed": [item.name for item in removed if is_key(item.old)],
-            "modified": [item["name"] for item in modified_result if item["classification"] == "breaking"],
-        },
-    }
+        modified_result.append(entry)
+    result = _section(
+        added=[item.name for item in added],
+        removed=[item.name for item in removed],
+        renamed=renamed_result,
+        modified=modified_result,
+        added_details=added_details,
+    )
+    if removed:
+        result["removed_classification"] = "breaking"
+        result["removed_reason"] = "Removing an index can break consumers or remove a key constraint."
+    if change.primary_changed:
+        result["primary_changed"] = True
+    primary_or_unique = _section(
+        added=[item.name for item in added if is_key(item.new)],
+        removed=[item.name for item in removed if is_key(item.old)],
+        modified=[item["name"] for item in modified_result if item["classification"] == "breaking"],
+    )
+    if primary_or_unique:
+        result["primary_or_unique"] = primary_or_unique
     return result, bool(added or removed or renamed or modified or change.primary_changed)
 
 

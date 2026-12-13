@@ -113,7 +113,7 @@ compare_schema_refs(
 )
 ```
 
-Paths are resolved against the directory of `openedge-project.json` (see `OPENEDGE_PROJECT_FILE`), not the working directory of the server process. A relative `base_schema_file` or `target_schema_file` is relative to that directory. Both files must be inside the project directory or one of its subdirectories, checked after symbolic links and `..` are resolved. To compare exports stored elsewhere, set `OPENEDGE_SCHEMA_ALLOW_OUTSIDE_PROJECT=1` in the server's `env` in `.vscode/mcp.json`; the setting belongs to the user's configuration, so the model cannot turn it on. `schema_file` must be a relative `.df` path inside the project directory, and the Git repository is the one that contains the project file. Optionally set `database` to name the compared schema in the response. The result groups table, field, index, and sequence changes (added, removed, renamed, modified), summarizes `additive_changes`, `potential_data_migrations`, and `breaking_changes`, and lists `warnings` such as area changes or unique indexes that are created inactive.
+Paths are resolved against the directory of `openedge-project.json` (see `OPENEDGE_PROJECT_FILE`), not the working directory of the server process. A relative `base_schema_file` or `target_schema_file` is relative to that directory. Both files must be inside the project directory or one of its subdirectories, checked after symbolic links and `..` are resolved. To compare exports stored elsewhere, set `OPENEDGE_SCHEMA_ALLOW_OUTSIDE_PROJECT=1` in the server's `env` in `.vscode/mcp.json`; the setting belongs to the user's configuration, so the model cannot turn it on. `schema_file` must be a relative `.df` path inside the project directory, and the Git repository is the one that contains the project file. Optionally set `database` to name the compared schema in the response. The result groups table, field, index, and sequence changes (added, removed, renamed, modified), summarizes `additive_changes`, `potential_data_migrations`, and `breaking_changes`, and lists `warnings` such as area changes or unique indexes that are created inactive. Only the change kinds that occur are listed: empty lists, the classification texts of change kinds that do not occur, and an empty `warnings` list are left out.
 
 Set `include_delta_df=true` to also return a UTF-8 Data Administration delta file in `delta_df`. It contains the required PSC trailer and byte count and uses the line endings of the target `.df`; it is returned as text and is not written to disk.
 
@@ -246,6 +246,8 @@ The last prompt invokes `add_relationship`. It validates the named databases, ta
 - `add_relationship`, to validate and add a relationship to the JSON catalog
 - `compare_schema_files`, to compare two `.df` files
 - `compare_schema_refs`, to compare one `.df` file across two Git refs
+
+To keep responses small for the model, `describe_table`, `get_table_context` and `list_indexes` leave out attributes that are unset or at their default (pass `include_defaults=true` to `describe_table` or `get_table_context` for all of them). `list_tables`, `find_field`, `search_schema` and `suggest_relationships` return at most `limit` results (default 100) as `{"items": [...], "truncated": bool}`.
 
 ## Developing the server
 

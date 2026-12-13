@@ -20,6 +20,22 @@ An stdio MCP server that reads the `dbConnections` entries in an OpenEdge `opene
 - `compare_schema_files` (compares two `.df` files)
 - `compare_schema_refs` (compares one `.df` file across two Git refs)
 
+### Response size
+
+Responses are kept small, because MCP clients pass them to a language model:
+
+- `describe_table`, `get_table_context` and `list_indexes` leave out attributes that are unset
+  (`null`) or equal to their default, such as `can_read: "*"`, `mandatory: false`, `extent: 0`,
+  `active: true` or an empty `triggers` list. Pass `include_defaults=true` to `describe_table` or
+  `get_table_context` for every attribute.
+- `list_tables`, `find_field`, `search_schema` and `suggest_relationships` take a `limit`
+  (default 100) and return `{"items": [...], "truncated": bool}`; `truncated` is `true` when more
+  results matched. `list_tables` and `find_field` items leave out unset values.
+- The compare result only lists the change kinds that occur: empty `added`, `removed`, `renamed`
+  and `modified` lists are left out, as are the `*_classification` and `*_reason` texts of change
+  kinds that do not occur, `primary_changed` when it is false and `warnings` when there are none.
+  An unchanged section is `{}`; `summary` always has all three counts.
+
 ```text
 compare_schema_files(
     base_schema_file="db/schema/before.df",
@@ -40,7 +56,8 @@ must be a relative `.df` path inside the project directory, and the Git reposito
 contains the project file.
 Git comparisons read schema blobs directly from Git and do not change the working tree.
 The response groups table, field, index, and sequence changes and summarizes their
-additive, potential data-migration, and breaking classifications.
+additive, potential data-migration, and breaking classifications. Change kinds that do not occur
+are left out (see [Response size](#response-size)).
 
 Parsing follows the Data Dictionary loader (`prodict/dump/_lodsddl.p`) and the delta
 (`include_delta_df=True`) follows the incremental dump (`prodict/dump/_dmpincr.p`) of the
@@ -90,7 +107,7 @@ get_table_context(
 )
 ```
 
-The response contains `table`, `fields`, `indexes`, `relationships`, and `related_tables`. Related-table metadata includes its name, description, depth, relationship fields, and primary or unique index fields. Set `include_related_fields` to include full field definitions for related tables. `max_related_tables` bounds the response, and `related_tables_truncated` reports when the limit was reached.
+The response contains `table`, `fields`, `indexes`, `relationships`, and `related_tables`. Related-table metadata includes its name, description, depth, relationship fields, and primary or unique index fields. Set `include_related_fields` to include full field definitions for related tables. `max_related_tables` bounds the response, and `related_tables_truncated` reports when the limit was reached. Field and index attributes that are unset or at their default are left out; set `include_defaults` to return all of them.
 
 ## Development container
 
