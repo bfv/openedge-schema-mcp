@@ -884,9 +884,8 @@ def _apply_index_statement(schema: DatabaseSchema, table: Table, statement: Stat
             for index in table.indexes:
                 index.primary = index is existing
         return
-    if statement.action == "UPDATE" and "INACTIVE" in statement.flags:
-        if existing is not None:
-            existing.active = False
+    if statement.action == "UPDATE" and "INACTIVE" in statement.flags and existing is not None:
+        existing.active = False
     if statement.action == "ADD":
         existing = Index(name=name, table=table.name)
         table.indexes.append(existing)
@@ -1076,7 +1075,8 @@ def _decode_df_text(contents: bytes, schema_path: Path) -> str:
         ) from error
     except UnicodeDecodeError as error:
         raise ValueError(
-            f"Schema file could not be decoded with cpstream '{source_encoding}' (normalized as '{encoding}'): {schema_path}"
+            f"Schema file could not be decoded with cpstream '{source_encoding}' "
+            f"(normalized as '{encoding}'): {schema_path}"
         ) from error
 
 

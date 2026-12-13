@@ -416,7 +416,10 @@ ADD SEQUENCE "NextClient"
         self.assertIn('DROP FIELD "old" OF "T"', delta_df)
 
     def test_extent_change_recreates_field(self) -> None:
-        base = 'ADD TABLE "T"\n\nADD FIELD "amount" OF "T" AS decimal\n  FORMAT "->>9.99"\n  INITIAL "0"\n  DECIMALS 2\n  EXTENT 3\n'
+        base = (
+            'ADD TABLE "T"\n\n'
+            'ADD FIELD "amount" OF "T" AS decimal\n  FORMAT "->>9.99"\n  INITIAL "0"\n  DECIMALS 2\n  EXTENT 3\n'
+        )
         target = base.replace("EXTENT 3", "EXTENT 5").replace("DECIMALS 2", "DECIMALS 0")
 
         delta_df = self.assert_delta_reproduces_target(base, target)
@@ -450,7 +453,11 @@ ADD INDEX "Code" ON "T"
         self.assertLess(delta_df.index('DROP INDEX "temp-'), delta_df.index('DROP FIELD "Z_code01" OF "T"'))
 
     def test_integer_to_int64_is_changed_in_place(self) -> None:
-        base = 'ADD TABLE "T"\n\nADD FIELD "id" OF "T" AS integer\n  FORMAT ">>9"\n  INITIAL "0"\n\nADD INDEX "id" ON "T"\n  UNIQUE\n  PRIMARY\n  INDEX-FIELD "id" ASCENDING\n'
+        base = (
+            'ADD TABLE "T"\n\n'
+            'ADD FIELD "id" OF "T" AS integer\n  FORMAT ">>9"\n  INITIAL "0"\n\n'
+            'ADD INDEX "id" ON "T"\n  UNIQUE\n  PRIMARY\n  INDEX-FIELD "id" ASCENDING\n'
+        )
         target = base.replace("AS integer", "AS int64")
 
         delta_df = self.assert_delta_reproduces_target(base, target)
@@ -459,7 +466,11 @@ ADD INDEX "Code" ON "T"
         self.assertNotIn("INDEX", delta_df.split("UPDATE FIELD", 1)[1])
 
     def test_case_sensitivity_change_recreates_index(self) -> None:
-        base = 'ADD TABLE "T"\n\nADD FIELD "code" OF "T" AS character\n  FORMAT "x(8)"\n  INITIAL ""\n\nADD INDEX "Code" ON "T"\n  PRIMARY\n  INDEX-FIELD "code" ASCENDING\n'
+        base = (
+            'ADD TABLE "T"\n\n'
+            'ADD FIELD "code" OF "T" AS character\n  FORMAT "x(8)"\n  INITIAL ""\n\n'
+            'ADD INDEX "Code" ON "T"\n  PRIMARY\n  INDEX-FIELD "code" ASCENDING\n'
+        )
         target = base.replace('INITIAL ""\n', 'INITIAL ""\n  CASE-SENSITIVE\n')
 
         delta_df = self.assert_delta_reproduces_target(base, target)
@@ -500,8 +511,10 @@ ADD INDEX "Code" ON "T"
                 "  INCREMENT 5\n", "  INCREMENT 10\n", 1
             )
             + 'ADD TABLE "Audit"\n  AREA "Data Area"\n  DUMP-NAME "audit"\n\n'
-            'ADD FIELD "AuditId" OF "Audit" AS int64\n  FORMAT "->,>>>,>>9"\n  INITIAL "0"\n  POSITION 2\n  ORDER 10\n\n'
-            'ADD INDEX "AuditId" ON "Audit"\n  AREA "Index Area"\n  UNIQUE\n  PRIMARY\n  INDEX-FIELD "AuditId" ASCENDING\n'
+            'ADD FIELD "AuditId" OF "Audit" AS int64\n'
+            '  FORMAT "->,>>>,>>9"\n  INITIAL "0"\n  POSITION 2\n  ORDER 10\n\n'
+            'ADD INDEX "AuditId" ON "Audit"\n'
+            '  AREA "Index Area"\n  UNIQUE\n  PRIMARY\n  INDEX-FIELD "AuditId" ASCENDING\n'
         )
 
         delta_df = self.assert_delta_reproduces_target(definitions, target)

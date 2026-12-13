@@ -786,9 +786,10 @@ class _IncrementalDump:
             self._block(
                 f"UPDATE INDEX {quote(new.name)} OF {quote(table_name)}", [f"DESCRIPTION {quote(new.description)}"]
             )
-        if (not new.active and old.active) or description_changed:
-            if not any(item.name == new.name for item in change.indexes):
-                change.indexes.append(_IndexChange(new.name, old.name, new, old, "modified"))
+        if ((not new.active and old.active) or description_changed) and not any(
+            item.name == new.name for item in change.indexes
+        ):
+            change.indexes.append(_IndexChange(new.name, old.name, new, old, "modified"))
 
     def _resolve_index_conflict(
         self, name: str, old_entries: list[_IndexEntry], table_name: str, original_names: dict[str, str]
