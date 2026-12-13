@@ -436,13 +436,15 @@ class SchemaCatalog:
 
         relations_file = self._relationships_directory() / f"{database}.json"
         relationship = self._parse_relationship(entry, database, relations_file)
-        for existing_relationship in self._load_relationships():
-            if _same_relationship(existing_relationship, relationship):
-                return {"created": False, "relationship": relationship_details(existing_relationship)}
+        # Hold the lock from the duplicate check to the write, so concurrent calls cannot overwrite each other.
+        with self._relationships_lock:
+            for existing_relationship in self._load_relationships():
+                if _same_relationship(existing_relationship, relationship):
+                    return {"created": False, "relationship": relationship_details(existing_relationship)}
 
-        document = self._relationship_document(relations_file, database)
-        document["relationships"].append(entry)
-        self._write_relationship_document(relations_file, document)
+            document = self._relationship_document(relations_file, database)
+            document["relationships"].append(entry)
+            self._write_relationship_document(relations_file, document)
         return {"created": True, "relationship": relationship_details(relationship)}
 
     def _project(self) -> dict[str, object]:
@@ -457,6 +459,18 @@ class SchemaCatalog:
             raise ValueError(f"OpenEdge project file was not found: {self.project_file}") from error
         except json.JSONDecodeError as error:
             raise ValueError(f"OpenEdge project file is not valid JSON: {self.project_file}") from error
+        if not isinstance(project, dict):
+            raise ValueError(f"OpenEdge project file does not contain a JSON object: {self.project_file}")
+        connections = project.get("dbConnections", [])
+        if not isinstance(connections, list):
+            raise ValueError(f"dbConnections in {self.project_file} is not a list.")
+        for position, connection in enumerate(connections):
+            if not isinstance(connection, dict):
+                raise ValueError(f"dbConnections[{position}] in {self.project_file} is not an object.")
+            if "name" not in connection:
+                raise ValueError(f'dbConnections[{position}] in {self.project_file} has no "name".')
+            if not isinstance(connection["name"], str):
+                raise ValueError(f'dbConnections[{position}] in {self.project_file} has a "name" that is not a string.')
         if signature is not None:
             self._project_cache = (signature, project)
         return project
@@ -554,19 +568,36 @@ class SchemaCatalog:
         return document
 
     def _write_relationship_document(self, relations_file: Path, document: dict[str, object]) -> None:
+        """Write the document atomically, keeping the indentation and line endings of an existing file."""
+        try:
+            existing_text = relations_file.read_bytes().decode("utf-8")
+        except FileNotFoundError:
+            existing_text = None
+        indent: str | int = 2 if existing_text is None else _json_indent(existing_text)
+        newline = "\r\n" if existing_text is not None and "\r\n" in existing_text else "\n"
         relations_file.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
+            newline=newline,
             dir=relations_file.parent,
             prefix=f".{relations_file.name}.",
             suffix=".tmp",
             delete=False,
         ) as temporary_file:
-            json.dump(document, temporary_file, indent=2)
-            temporary_file.write("\n")
             temporary_path = Path(temporary_file.name)
-        temporary_path.replace(relations_file)
+            try:
+                json.dump(document, temporary_file, indent=indent, ensure_ascii=False)
+                temporary_file.write("\n")
+            except BaseException:
+                temporary_file.close()
+                temporary_path.unlink(missing_ok=True)
+                raise
+        try:
+            temporary_path.replace(relations_file)
+        except BaseException:
+            temporary_path.unlink(missing_ok=True)
+            raise
 
     def _parse_relationship(
         self,
@@ -635,6 +666,17 @@ class _RelationshipCache:
     relationships: list[Relationship]
     # For each (database, table), its relationships in file order and the table at their other end.
     neighbours: dict[tuple[str, str], list[tuple[Relationship, tuple[str, str]]]]
+
+
+def _json_indent(text: str) -> str | int:
+    """Return the indentation used in a JSON text: a tab, a number of spaces, or 2 when it cannot be detected."""
+    match = re.search(r"[\[{][ \t]*\r?\n([ \t]+)\S", text)
+    if match is None:
+        return 2
+    whitespace = match.group(1)
+    if whitespace.startswith("\t"):
+        return "\t"
+    return len(whitespace)
 
 
 def _file_signature(path: Path) -> tuple[int, int] | None:

@@ -1,6 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import difflib
 import json
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -210,6 +213,161 @@ class SchemaCatalogTests(unittest.TestCase):
         self.assertFalse(duplicate["created"])
         self.assertEqual(1, len(document["relationships"]))
         self.assertEqual("OrderLine", document["relationships"][0]["from"]["table"])
+
+    def _write_project(self, project_directory: Path, project: object) -> Path:
+        project_file = project_directory / "openedge-project.json"
+        project_file.write_text(json.dumps(project), encoding="utf-8")
+        return project_file
+
+    def _sports_project(self, project_directory: Path) -> Path:
+        return self._write_project(
+            project_directory,
+            {"dbConnections": [{"name": "sports2020", "schemaFile": str(PROJECT_FILE.parent / "sports2020.df")}]},
+        )
+
+    def test_concurrent_add_relationship_calls_keep_every_relationship(self) -> None:
+        relationships = [
+            ("OrderLine", ["OrderNum"], "Order", ["OrderNum"]),
+            ("Order", ["CustNum"], "Customer", ["CustNum"]),
+            ("Order", ["SalesRep"], "Salesrep", ["SalesRep"]),
+            ("Invoice", ["CustNum"], "Customer", ["CustNum"]),
+            ("Invoice", ["OrderNum"], "Order", ["OrderNum"]),
+            ("OrderLine", ["Itemnum"], "Item", ["Itemnum"]),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            project_directory = Path(directory)
+            catalog = SchemaCatalog(self._sports_project(project_directory))
+            barrier = threading.Barrier(len(relationships) * 2)
+
+            def add(relationship: tuple[str, list[str], str, list[str]]) -> bool:
+                barrier.wait()
+                return catalog.add_relationship("sports2020", *relationship)["created"]
+
+            # Every relationship is submitted twice, so the duplicate check races as well.
+            with ThreadPoolExecutor(max_workers=len(relationships) * 2) as executor:
+                created = list(executor.map(add, relationships * 2))
+
+            relations_directory = project_directory / "schema-relations"
+            document = json.loads((relations_directory / "sports2020.json").read_text(encoding="utf-8"))
+            leftovers = [path.name for path in relations_directory.iterdir() if path.suffix == ".tmp"]
+
+        self.assertEqual(len(relationships), created.count(True))
+        self.assertEqual(
+            sorted((from_table, to_table, fields[0]) for from_table, fields, to_table, _ in relationships),
+            sorted(
+                (entry["from"]["table"], entry["to"]["table"], entry["from"]["fields"][0])
+                for entry in document["relationships"]
+            ),
+        )
+        self.assertEqual([], leftovers)
+
+    def test_failed_relationship_write_removes_temporary_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project_directory = Path(directory)
+            catalog = SchemaCatalog(self._sports_project(project_directory))
+
+            with (
+                patch("openedge_schema_mcp.schema.json.dump", side_effect=OSError("disk full")),
+                self.assertRaises(OSError),
+            ):
+                catalog.add_relationship("sports2020", "OrderLine", ["OrderNum"], "Order", ["OrderNum"])
+
+            relations_directory = project_directory / "schema-relations"
+            remaining = sorted(path.name for path in relations_directory.iterdir())
+
+        self.assertEqual([], remaining)
+
+    def test_add_relationship_keeps_tab_indentation_and_non_ascii_text(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project_directory = Path(directory)
+            catalog = SchemaCatalog(self._sports_project(project_directory))
+            relations_directory = project_directory / "schema-relations"
+            relations_directory.mkdir()
+            relations_file = relations_directory / "sports2020.json"
+            existing = {
+                "database": "sports2020",
+                "relationships": [
+                    {
+                        "from": {"table": "Order", "fields": ["CustNum"]},
+                        "to": {"table": "Customer", "fields": ["CustNum"]},
+                        "cardinality": "many-to-one",
+                        "description": "Één bestelling hoort bij één klant.",
+                    }
+                ],
+            }
+            original = json.dumps(existing, indent="\t", ensure_ascii=False) + "\n"
+            relations_file.write_bytes(original.encode("utf-8"))
+
+            catalog.add_relationship(
+                "sports2020", "OrderLine", ["OrderNum"], "Order", ["OrderNum"], description="Größe der Bestellung"
+            )
+
+            updated = relations_file.read_bytes().decode("utf-8")
+
+        existing["relationships"].append(
+            {
+                "from": {"table": "OrderLine", "fields": ["OrderNum"]},
+                "to": {"table": "Order", "fields": ["OrderNum"]},
+                "cardinality": "many-to-one",
+                "description": "Größe der Bestellung",
+            }
+        )
+        self.assertEqual(json.dumps(existing, indent="\t", ensure_ascii=False) + "\n", updated)
+        diff = list(difflib.unified_diff(original.splitlines(), updated.splitlines(), lineterm="", n=0))[2:]
+        removed = [line for line in diff if line.startswith("-")]
+        added = [line for line in diff if line.startswith("+")]
+        # The diff only adds the new entry (at most the previous closing brace gains a comma).
+        self.assertLessEqual(set(removed), {"-\t\t}"})
+        self.assertTrue(all(line.startswith("+\t\t") for line in added))
+        self.assertIn('+\t\t\t"description": "Größe der Bestellung"', added)
+
+    def test_add_relationship_keeps_space_indentation_and_crlf_line_endings(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project_directory = Path(directory)
+            catalog = SchemaCatalog(self._sports_project(project_directory))
+            relations_directory = project_directory / "schema-relations"
+            relations_directory.mkdir()
+            relations_file = relations_directory / "sports2020.json"
+            original = json.dumps({"database": "sports2020", "relationships": []}, indent=4) + "\n"
+            relations_file.write_bytes(original.replace("\n", "\r\n").encode("utf-8"))
+
+            catalog.add_relationship("sports2020", "OrderLine", ["OrderNum"], "Order", ["OrderNum"])
+
+            updated = relations_file.read_bytes().decode("utf-8")
+
+        self.assertIn('\r\n    "relationships": [\r\n        {\r\n            "from"', updated)
+        self.assertNotIn("\n", updated.replace("\r\n", ""))
+
+    def test_rejects_db_connections_that_are_not_a_list(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = SchemaCatalog(self._write_project(Path(directory), {"dbConnections": {"name": "sports2020"}}))
+
+            with self.assertRaisesRegex(ValueError, r"dbConnections in .*openedge-project\.json is not a list"):
+                catalog.databases()
+
+    def test_rejects_db_connection_without_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            project = {"dbConnections": [{"name": "sports2020", "schemaFile": "a.df"}, {"schemaFile": "b.df"}]}
+            catalog = SchemaCatalog(self._write_project(Path(directory), project))
+
+            with self.assertRaisesRegex(ValueError, r'dbConnections\[1\] in .*openedge-project\.json has no "name"'):
+                catalog.schema("sports2020")
+
+    def test_rejects_db_connection_with_non_string_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = SchemaCatalog(self._write_project(Path(directory), {"dbConnections": [{"name": 42}]}))
+
+            with self.assertRaisesRegex(
+                ValueError, r'dbConnections\[0\] in .*openedge-project\.json has a "name" that is not a string'
+            ):
+                catalog.databases()
+
+    def test_rejects_db_connection_that_is_not_an_object(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = SchemaCatalog(self._write_project(Path(directory), {"dbConnections": ["sports2020"]}))
+
+            with self.assertRaisesRegex(ValueError, r"dbConnections\[0\] in .*openedge-project\.json is not an object"):
+                catalog.databases()
 
     def test_reads_df_using_normalized_cpstream_encoding(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
