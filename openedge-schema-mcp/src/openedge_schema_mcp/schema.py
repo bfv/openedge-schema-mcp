@@ -10,8 +10,27 @@ import os
 import re
 import tempfile
 import threading
+from typing import TYPE_CHECKING, Any, cast
 
 from .df_parser import Property, Statement, parse_df_document, trailer_codepage
+from .results import (
+    AddRelationshipResult,
+    Cardinality,
+    DatabaseInfo,
+    RelatedTable,
+    RelatedTableContext,
+    RelationshipDetails,
+    RelationshipEndpointDetails,
+    SchemaDetails,
+    SuggestedRelationship,
+    TableContext,
+)
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
+
+# A parsed JSON object (openedge-project.json, a relationship file).
+JsonObject = dict[str, Any]
 
 
 @dataclass
@@ -118,11 +137,13 @@ class Table:
     is_partitioned: bool = False
     sql_table: bool = False
 
-    def field(self, field_name: str) -> Field | None:
-        return next((item for item in self.fields if item.name.casefold() == field_name.casefold()), None)
+    def find_field(self, field_name: str) -> Field | None:
+        key = field_name.casefold()
+        return next((item for item in self.fields if item.name.casefold() == key), None)
 
-    def index(self, index_name: str) -> Index | None:
-        return next((item for item in self.indexes if item.name.casefold() == index_name.casefold()), None)
+    def find_index(self, index_name: str) -> Index | None:
+        key = index_name.casefold()
+        return next((item for item in self.indexes if item.name.casefold() == key), None)
 
     @property
     def primary_index(self) -> Index | None:
@@ -144,22 +165,28 @@ class Sequence:
 class RelationshipEndpoint:
     database: str
     table: str
-    fields: list[str]
+    fields: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class Relationship:
     from_endpoint: RelationshipEndpoint
     to_endpoint: RelationshipEndpoint
-    cardinality: str
+    cardinality: Cardinality
     name: str | None = None
     description: str | None = None
+
+    @property
+    def key(self) -> tuple[RelationshipEndpoint, RelationshipEndpoint, Cardinality]:
+        """What makes two relationships the same; the name and description do not count."""
+        return (self.from_endpoint, self.to_endpoint, self.cardinality)
 
 
 @dataclass
 class DatabaseSchema:
     name: str
     schema_file: Path
+    # Keyed by the casefolded table name, in definition order.
     tables: dict[str, Table] = field(default_factory=dict)
     sequences: list[Sequence] = field(default_factory=list)
     definitions: dict[tuple[str, ...], str] = field(default_factory=dict)
@@ -174,13 +201,17 @@ class DatabaseSchema:
         return found
 
     def find_table(self, table_name: str) -> Table | None:
-        table = self.tables.get(table_name)
-        if table is not None:
-            return table
-        return next((item for name, item in self.tables.items() if name.casefold() == table_name.casefold()), None)
+        return self.tables.get(table_name.casefold())
+
+    def add_table(self, table: Table) -> None:
+        self.tables[table.name.casefold()] = table
+
+    def remove_table(self, table: Table) -> None:
+        del self.tables[table.name.casefold()]
 
     def sequence(self, sequence_name: str) -> Sequence | None:
-        return next((item for item in self.sequences if item.name.casefold() == sequence_name.casefold()), None)
+        key = sequence_name.casefold()
+        return next((item for item in self.sequences if item.name.casefold() == key), None)
 
 
 class SchemaCatalog:
@@ -192,40 +223,40 @@ class SchemaCatalog:
         self._schemas: dict[tuple[str, Path], tuple[tuple[int, int], DatabaseSchema]] = {}
         self._schemas_lock = threading.Lock()
         # The project file contents, with the file signature they were read from.
-        self._project_cache: tuple[tuple[int, int], dict[str, object]] | None = None
+        self._project_cache: tuple[tuple[int, int], JsonObject] | None = None
         # Validated relationships, valid while the relationship files and the schemas they refer to are unchanged.
         self._relationships_cache: _RelationshipCache | None = None
         self._relationships_lock = threading.RLock()
 
-    def databases(self) -> list[dict[str, object]]:
-        project = self._project()
+    def databases(self) -> list[DatabaseInfo]:
         return [
             {
                 "name": connection["name"],
                 "schema_file": str(self._schema_path(connection)),
                 "aliases": connection.get("aliases", []),
             }
-            for connection in project.get("dbConnections", [])
+            for connection in self._connections()
         ]
 
     def schema(self, database_name: str) -> DatabaseSchema:
         """Return the parsed schema, parsing the .df again only when the file has changed."""
         connection = self._connection(database_name)
         schema_path = self._schema_path(connection)
-        key = (connection["name"].casefold(), schema_path)
+        name: str = connection["name"]
+        key = (name.casefold(), schema_path)
         signature = _file_signature(schema_path)
         with self._schemas_lock:
             cached = self._schemas.get(key)
             if cached is not None and signature is not None and cached[0] == signature:
                 return cached[1]
-            schema = parse_df(database_name=connection["name"], schema_file=schema_path)
+            schema = parse_df(database_name=name, schema_file=schema_path)
             if signature is not None:
                 self._schemas[key] = (signature, schema)
             return schema
 
     def relationships(
         self, database_name: str, table_name: str | None = None, direction: str = "both"
-    ) -> list[dict[str, object]]:
+    ) -> list[RelationshipDetails]:
         if direction not in {"both", "outgoing", "incoming"}:
             raise ValueError("direction must be 'both', 'outgoing', or 'incoming'.")
 
@@ -237,7 +268,7 @@ class SchemaCatalog:
             if _relationship_matches(relationship, database, table_name, direction)
         ]
 
-    def related_tables(self, database_name: str, table_name: str, depth: int = 1) -> list[dict[str, object]]:
+    def related_tables(self, database_name: str, table_name: str, depth: int = 1) -> list[RelatedTable]:
         if depth < 1:
             raise ValueError("depth must be at least 1.")
 
@@ -245,7 +276,7 @@ class SchemaCatalog:
         source_table = self.schema(source_database).table(table_name).name
         frontier = {(source_database.casefold(), source_table.casefold())}
         visited = set(frontier)
-        related: list[dict[str, object]] = []
+        related: list[RelatedTable] = []
 
         relationships = self._load_relationships()
         for current_depth in range(1, depth + 1):
@@ -277,11 +308,12 @@ class SchemaCatalog:
         self,
         database_name: str,
         table_name: str,
+        *,
         relationship_depth: int = 1,
         include_related_fields: bool = False,
         max_related_tables: int = 20,
         include_defaults: bool = False,
-    ) -> dict[str, object]:
+    ) -> TableContext:
         """Return bounded schema and configured-relationship context for one table.
 
         Field and index details leave out attributes that are unset or at their default, unless
@@ -295,10 +327,10 @@ class SchemaCatalog:
         related = self.related_tables(schema.name, table.name, relationship_depth)
         included_related = related[:max_related_tables]
 
-        related_tables: list[dict[str, object]] = []
+        related_tables: list[RelatedTableContext] = []
         for related_table in included_related:
-            related_schema = self.schema(str(related_table["database"]))
-            related_definition = related_schema.table(str(related_table["table"]))
+            related_schema = self.schema(related_table["database"])
+            related_definition = related_schema.table(related_table["table"])
             relationship = related_table["relationship"]
             related_endpoint = next(
                 endpoint
@@ -306,7 +338,7 @@ class SchemaCatalog:
                 if endpoint["database"].casefold() == related_schema.name.casefold()
                 and endpoint["table"].casefold() == related_definition.name.casefold()
             )
-            details: dict[str, object] = {
+            details: RelatedTableContext = {
                 "database": related_schema.name,
                 "table": related_definition.name,
                 "description": related_definition.description,
@@ -319,7 +351,7 @@ class SchemaCatalog:
                 ],
             }
             if include_related_fields:
-                details["fields"] = [schema_details(field, include_defaults) for field in related_definition.fields]
+                details["fields"] = [schema_details(item, include_defaults) for item in related_definition.fields]
             related_tables.append(details)
 
         return {
@@ -329,7 +361,7 @@ class SchemaCatalog:
                 "description": table.description,
                 "dump_name": table.dump_name,
             },
-            "fields": [schema_details(field, include_defaults) for field in table.fields],
+            "fields": [schema_details(item, include_defaults) for item in table.fields],
             "indexes": [schema_details(index, include_defaults) for index in table.indexes],
             "relationships": [entry["relationship"] for entry in included_related],
             "related_tables": related_tables,
@@ -342,8 +374,9 @@ class SchemaCatalog:
         from_table: str,
         to_database: str,
         to_table: str,
+        *,
         max_depth: int = 4,
-    ) -> list[dict[str, object]]:
+    ) -> list[RelationshipDetails]:
         if max_depth < 1:
             raise ValueError("max_depth must be at least 1.")
 
@@ -371,9 +404,9 @@ class SchemaCatalog:
                 break
         return []
 
-    def suggested_relationships(self, database_name: str, table_name: str | None = None) -> list[dict[str, object]]:
+    def suggested_relationships(self, database_name: str, table_name: str | None = None) -> list[SuggestedRelationship]:
         source_schema = self.schema(database_name)
-        source_tables = [source_schema.table(table_name)] if table_name else source_schema.tables.values()
+        source_tables = [source_schema.table(table_name)] if table_name else list(source_schema.tables.values())
         # Fields that are the only component of a unique index, by name, in table order.
         unique_keys: dict[str, list[tuple[Table, Field]]] = {}
         for target_table in source_schema.tables.values():
@@ -383,7 +416,7 @@ class SchemaCatalog:
             for target_field in target_table.fields:
                 if target_field.name.casefold() in single_field_keys:
                     unique_keys.setdefault(target_field.name.casefold(), []).append((target_table, target_field))
-        suggestions: list[dict[str, object]] = []
+        suggestions: list[SuggestedRelationship] = []
         for source_table in source_tables:
             for source_field in source_table.fields:
                 for target_table, target_field in unique_keys.get(source_field.name.casefold(), ()):
@@ -420,20 +453,22 @@ class SchemaCatalog:
         from_fields: list[str],
         to_table: str,
         to_fields: list[str],
+        *,
         to_database: str | None = None,
-        cardinality: str = "many-to-one",
+        cardinality: Cardinality = "many-to-one",
         name: str | None = None,
         description: str | None = None,
-    ) -> dict[str, object]:
+    ) -> AddRelationshipResult:
         database = self.schema(database_name).name
         target_database = self.schema(to_database or database).name
-        entry: dict[str, object] = {
+        to_entry: JsonObject = {"table": to_table, "fields": to_fields}
+        if target_database.casefold() != database.casefold():
+            to_entry["database"] = target_database
+        entry: JsonObject = {
             "from": {"table": from_table, "fields": from_fields},
-            "to": {"table": to_table, "fields": to_fields},
+            "to": to_entry,
             "cardinality": cardinality,
         }
-        if target_database.casefold() != database.casefold():
-            entry["to"]["database"] = target_database
         if name is not None:
             entry["name"] = name
         if description is not None:
@@ -443,16 +478,16 @@ class SchemaCatalog:
         relationship = self._parse_relationship(entry, database, relations_file)
         # Hold the lock from the duplicate check to the write, so concurrent calls cannot overwrite each other.
         with self._relationships_lock:
-            for existing_relationship in self._load_relationships():
-                if _same_relationship(existing_relationship, relationship):
-                    return {"created": False, "relationship": relationship_details(existing_relationship)}
+            existing = next((item for item in self._load_relationships() if item.key == relationship.key), None)
+            if existing is not None:
+                return {"created": False, "relationship": relationship_details(existing)}
 
             document = self._relationship_document(relations_file, database)
             document["relationships"].append(entry)
             self._write_relationship_document(relations_file, document)
         return {"created": True, "relationship": relationship_details(relationship)}
 
-    def _project(self) -> dict[str, object]:
+    def _project(self) -> JsonObject:
         """Return the project file contents, reading the file again only when it has changed."""
         signature = _file_signature(self.project_file)
         cached = self._project_cache
@@ -480,13 +515,17 @@ class SchemaCatalog:
             self._project_cache = (signature, project)
         return project
 
-    def _connection(self, database_name: str) -> dict[str, object]:
-        for connection in self._project().get("dbConnections", []):
+    def _connections(self) -> list[JsonObject]:
+        """The dbConnections of the project file; _project() has checked that each is an object with a name."""
+        return cast(list[JsonObject], self._project().get("dbConnections", []))
+
+    def _connection(self, database_name: str) -> JsonObject:
+        for connection in self._connections():
             if connection["name"].casefold() == database_name.casefold():
                 return connection
         raise ValueError(f"Database '{database_name}' is not configured in {self.project_file.name}.")
 
-    def _schema_path(self, connection: dict[str, object]) -> Path:
+    def _schema_path(self, connection: JsonObject) -> Path:
         schema_file = connection.get("schemaFile")
         if not schema_file:
             raise ValueError(f"Database '{connection['name']}' has no schemaFile configured.")
@@ -558,7 +597,7 @@ class SchemaCatalog:
             raise ValueError("schemaRelationsDirectory must be a string.")
         return (self.project_file.parent / configured_directory).resolve()
 
-    def _relationship_document(self, relations_file: Path, database_name: str) -> dict[str, object]:
+    def _relationship_document(self, relations_file: Path, database_name: str) -> JsonObject:
         if not relations_file.exists():
             return {"database": database_name, "relationships": []}
         try:
@@ -572,7 +611,7 @@ class SchemaCatalog:
             raise ValueError(f"Relationship file database does not match '{database_name}': {relations_file}")
         return document
 
-    def _write_relationship_document(self, relations_file: Path, document: dict[str, object]) -> None:
+    def _write_relationship_document(self, relations_file: Path, document: JsonObject) -> None:
         """Write the document atomically, keeping the indentation and line endings of an existing file."""
         try:
             existing_text = relations_file.read_bytes().decode("utf-8")
@@ -643,7 +682,7 @@ class SchemaCatalog:
             not isinstance(database_name, str)
             or not isinstance(table_name, str)
             or not (
-                isinstance(field_names, list) and all(isinstance(field, str) for field in field_names) and field_names
+                isinstance(field_names, list) and all(isinstance(item, str) for item in field_names) and field_names
             )
         ):
             raise ValueError(f"Relationship endpoint is invalid in {relations_file}")
@@ -654,9 +693,9 @@ class SchemaCatalog:
             if schemas is not None:
                 schemas[database_name.casefold()] = schema
         table = schema.table(table_name)
-        actual_fields = {field.name.casefold(): field.name for field in table.fields}
+        actual_fields = {item.name.casefold(): item.name for item in table.fields}
         try:
-            fields = [actual_fields[field.casefold()] for field in field_names]
+            fields = tuple(actual_fields[item.casefold()] for item in field_names)
         except KeyError as error:
             raise ValueError(f"Relationship field was not found in {table.name} ({relations_file})") from error
         return RelationshipEndpoint(database=schema.name, table=table.name, fields=fields)
@@ -725,6 +764,29 @@ def _definition_key(kind: str, *names: str) -> tuple[str, ...]:
     return (kind, *(name.casefold() for name in names))
 
 
+def _rename_definition_keys(
+    schema: DatabaseSchema, kinds: frozenset[str], owner: tuple[str, ...], old_name: str, new_name: str
+) -> None:
+    """Move the ``definitions`` and ``unparsed`` entries of a renamed object to its new name.
+
+    ``kinds`` are the definition kinds whose key holds the renamed name after the ``owner`` names: a
+    renamed table also renames the keys of its fields and indexes.
+    """
+    owner_key = tuple(name.casefold() for name in owner)
+    old_prefix = (*owner_key, old_name.casefold())
+    new_prefix = (*owner_key, new_name.casefold())
+    _replace_key_prefix(schema.definitions, kinds, old_prefix, new_prefix)
+    _replace_key_prefix(schema.unparsed, kinds, old_prefix, new_prefix)
+
+
+def _replace_key_prefix[V](
+    mapping: dict[tuple[str, ...], V], kinds: frozenset[str], old_prefix: tuple[str, ...], new_prefix: tuple[str, ...]
+) -> None:
+    size = len(old_prefix)
+    for key in [key for key in mapping if key[0] in kinds and key[1 : size + 1] == old_prefix]:
+        mapping[(key[0], *new_prefix, *key[size + 1 :])] = mapping.pop(key)
+
+
 def _apply_statement(schema: DatabaseSchema, statement: Statement) -> None:
     """Apply one statement to the model, following the loader's keyword handling."""
     kind = statement.object_type
@@ -750,60 +812,62 @@ def _apply_table_statement(schema: DatabaseSchema, statement: Statement, name: s
     existing = schema.find_table(name)
     if statement.action == "DROP":
         if existing is not None:
-            del schema.tables[existing.name]
+            schema.remove_table(existing)
         return
     if statement.action == "RENAME":
         if existing is not None and statement.new_name:
-            del schema.tables[existing.name]
-            existing.name = statement.new_name
-            for item in existing.fields:
-                item.table = statement.new_name
-            for item in existing.indexes:
-                item.table = statement.new_name
-            schema.tables[existing.name] = existing
+            new_name = statement.new_name
+            schema.remove_table(existing)
+            _rename_definition_keys(schema, frozenset({"table", "field", "index"}), (), existing.name, new_name)
+            existing.name = new_name
+            for table_field in existing.fields:
+                table_field.table = new_name
+            for index in existing.indexes:
+                index.table = new_name
+            schema.add_table(existing)
         return
     if statement.action == "ADD":
         existing = Table(name=name)
-        schema.tables[name] = existing
+        schema.add_table(existing)
         schema.definitions[_definition_key("table", name)] = statement.source
     elif existing is None:
         return
-    unparsed: list[str] = []
-    for item in statement.properties:
-        if not _set_table_property(existing, item):
-            unparsed.append(_property_text(item))
+    unparsed = [_property_text(item) for item in statement.properties if not _set_table_property(existing, item)]
     if unparsed:
         schema.unparsed.setdefault(_definition_key("table", existing.name), []).extend(unparsed)
 
 
+# Table keywords that set a text attribute as is.
+_TABLE_PROPERTIES = {
+    "DESCRIPTION": "description",
+    "DESC": "description",
+    "DUMP-NAME": "dump_name",
+    "LABEL": "label",
+    "LABEL-SA": "label_sa",
+    "VALEXP": "validation_expression",
+    "VALMSG": "validation_message",
+    "VALMSG-SA": "validation_message_sa",
+    "CAN-CREATE": "can_create",
+    "CAN-INSERT": "can_create",
+    "CAN-READ": "can_read",
+    "CAN-SELECT": "can_read",
+    "CAN-WRITE": "can_write",
+    "CAN-UPDATE": "can_write",
+    "CAN-DELETE": "can_delete",
+    "CAN-DUMP": "can_dump",
+    "CAN-LOAD": "can_load",
+    "CATEGORY": "category",
+    "FILE-MISC26": "file_misc26",
+    "AREA": "area",
+}
+
+
 def _set_table_property(table: Table, item: Property) -> bool:
     keyword, value = item.keyword, item.value
-    simple = {
-        "DESCRIPTION": "description",
-        "DESC": "description",
-        "DUMP-NAME": "dump_name",
-        "LABEL": "label",
-        "LABEL-SA": "label_sa",
-        "VALEXP": "validation_expression",
-        "VALMSG": "validation_message",
-        "VALMSG-SA": "validation_message_sa",
-        "CAN-CREATE": "can_create",
-        "CAN-INSERT": "can_create",
-        "CAN-READ": "can_read",
-        "CAN-SELECT": "can_read",
-        "CAN-WRITE": "can_write",
-        "CAN-UPDATE": "can_write",
-        "CAN-DELETE": "can_delete",
-        "CAN-DUMP": "can_dump",
-        "CAN-LOAD": "can_load",
-        "CATEGORY": "category",
-        "FILE-MISC26": "file_misc26",
-        "AREA": "area",
-    }
-    if keyword in simple:
+    if keyword in _TABLE_PROPERTIES:
         if keyword == "VALEXP" and value is not None:
             value = value.strip()
-        setattr(table, simple[keyword], value)
+        setattr(table, _TABLE_PROPERTIES[keyword], value)
     elif keyword in {"FROZEN", "HIDDEN"}:
         setattr(table, keyword.casefold(), value == "yes")
     elif keyword == "MULTITENANT":
@@ -822,22 +886,27 @@ def _set_table_property(table: Table, item: Property) -> bool:
 
 
 def _apply_field_statement(schema: DatabaseSchema, table: Table, statement: Statement, name: str) -> None:
-    existing = table.field(name)
+    existing = table.find_field(name)
     if statement.action == "DROP":
         if existing is not None:
             table.fields.remove(existing)
+            old_key = existing.name.casefold()
             for index in list(table.indexes):
-                if any(component.casefold() == existing.name.casefold() for component in index.fields):
+                if any(component.casefold() == old_key for component in index.fields):
                     table.indexes.remove(index)
         return
     if statement.action == "RENAME":
         if existing is not None and statement.new_name:
+            new_name = statement.new_name
+            # An index may spell the field name in another case: names are compared case-insensitively.
+            old_key = existing.name.casefold()
             for index in table.indexes:
-                index.fields = [statement.new_name if item == existing.name else item for item in index.fields]
+                index.fields = [new_name if item.casefold() == old_key else item for item in index.fields]
                 for component in index.components:
-                    if component.name == existing.name:
-                        component.name = statement.new_name
-            existing.name = statement.new_name
+                    if component.name.casefold() == old_key:
+                        component.name = new_name
+            _rename_definition_keys(schema, frozenset({"field"}), (table.name,), existing.name, new_name)
+            existing.name = new_name
         return
     if statement.action == "ADD":
         existing = Field(name=name, table=table.name, data_type="")
@@ -845,60 +914,63 @@ def _apply_field_statement(schema: DatabaseSchema, table: Table, statement: Stat
         schema.definitions[_definition_key("field", table.name, name)] = statement.source
     elif existing is None:
         return
-    unparsed: list[str] = []
-    for item in statement.properties:
-        if not _set_field_property(existing, item):
-            unparsed.append(_property_text(item))
+    unparsed = [_property_text(item) for item in statement.properties if not _set_field_property(existing, item)]
     if unparsed:
         schema.unparsed.setdefault(_definition_key("field", table.name, existing.name), []).extend(unparsed)
 
 
+# Field keywords that set a text attribute as is.
+_FIELD_PROPERTIES = {
+    "DESCRIPTION": "description",
+    "DESC": "description",
+    "FORMAT": "format",
+    "FORMAT-SA": "format_sa",
+    "INITIAL": "initial",
+    "DEFAULT": "initial",
+    "INITIAL-SA": "initial_sa",
+    "LABEL": "label",
+    "LABEL-SA": "label_sa",
+    "COLUMN-LABEL": "column_label",
+    "COLUMN-LABEL-SA": "column_label_sa",
+    "HELP": "help_text",
+    "HELP-SA": "help_sa",
+    "VALEXP": "validation_expression",
+    "VALMSG": "validation_message",
+    "VALMSG-SA": "validation_message_sa",
+    "VIEW-AS": "view_as",
+    "CAN-READ": "can_read",
+    "CAN-SELECT": "can_read",
+    "CAN-WRITE": "can_write",
+    "CAN-UPDATE": "can_write",
+    "LOB-AREA": "lob_area",
+    "LOB-SIZE": "lob_size",
+    "CLOB-CODEPAGE": "clob_codepage",
+    "CLOB-COLLATION": "clob_collation",
+}
+# Field keywords that set an integer attribute.
+_FIELD_INTEGER_PROPERTIES = {
+    "POSITION": "position",
+    "EXTENT": "extent",
+    "DECIMALS": "decimals",
+    "LENGTH": "length",
+    "SCALE": "length",
+    "ORDER": "order",
+    "CLOB-TYPE": "clob_type",
+}
+# Data type synonyms, by casefolded name, and the name the loader stores.
+_DATA_TYPE_ALIASES = {"boolean": "logical", "dbkey": "recid"}
+
+
 def _set_field_property(target: Field, item: Property) -> bool:
     keyword, value = item.keyword, item.value
-    simple = {
-        "DESCRIPTION": "description",
-        "DESC": "description",
-        "FORMAT": "format",
-        "FORMAT-SA": "format_sa",
-        "INITIAL": "initial",
-        "DEFAULT": "initial",
-        "INITIAL-SA": "initial_sa",
-        "LABEL": "label",
-        "LABEL-SA": "label_sa",
-        "COLUMN-LABEL": "column_label",
-        "COLUMN-LABEL-SA": "column_label_sa",
-        "HELP": "help_text",
-        "HELP-SA": "help_sa",
-        "VALEXP": "validation_expression",
-        "VALMSG": "validation_message",
-        "VALMSG-SA": "validation_message_sa",
-        "VIEW-AS": "view_as",
-        "CAN-READ": "can_read",
-        "CAN-SELECT": "can_read",
-        "CAN-WRITE": "can_write",
-        "CAN-UPDATE": "can_write",
-        "LOB-AREA": "lob_area",
-        "LOB-SIZE": "lob_size",
-        "CLOB-CODEPAGE": "clob_codepage",
-        "CLOB-COLLATION": "clob_collation",
-    }
-    integers = {
-        "POSITION": "position",
-        "EXTENT": "extent",
-        "DECIMALS": "decimals",
-        "LENGTH": "length",
-        "SCALE": "length",
-        "ORDER": "order",
-        "CLOB-TYPE": "clob_type",
-    }
     if keyword in {"AS", "TYPE"}:
         data_type = value or ""
-        target.data_type = {"boolean": "logical", "dbkey": "recid"}.get(data_type.casefold(), data_type)
-    elif keyword in simple:
-        setattr(target, simple[keyword], value)
-    elif keyword in integers:
+        target.data_type = _DATA_TYPE_ALIASES.get(data_type.casefold(), data_type)
+    elif keyword in _FIELD_PROPERTIES:
+        setattr(target, _FIELD_PROPERTIES[keyword], value)
+    elif keyword in _FIELD_INTEGER_PROPERTIES:
         number = _integer(value)
-        setattr(target, integers[keyword], 0 if keyword == "EXTENT" and number is None else number)
+        setattr(target, _FIELD_INTEGER_PROPERTIES[keyword], 0 if keyword == "EXTENT" and number is None else number)
     elif keyword in {"MAX-WIDTH", "SQL-WIDTH"}:
         target.max_width = _integer(value)
     elif keyword == "LOB-BYTES":
@@ -917,13 +989,14 @@ def _set_field_property(target: Field, item: Property) -> bool:
 
 
 def _apply_index_statement(schema: DatabaseSchema, table: Table, statement: Statement, name: str) -> None:
-    existing = table.index(name)
+    existing = table.find_index(name)
     if statement.action == "DROP":
         if existing is not None:
             table.indexes.remove(existing)
         return
     if statement.action == "RENAME":
         if existing is not None and statement.new_name:
+            _rename_definition_keys(schema, frozenset({"index"}), (table.name,), existing.name, statement.new_name)
             existing.name = statement.new_name
         return
     if statement.action == "UPDATE" and "PRIMARY" in statement.flags:
@@ -941,10 +1014,7 @@ def _apply_index_statement(schema: DatabaseSchema, table: Table, statement: Stat
             _set_index_property(table, existing, Property(flag, "yes"))
     elif existing is None:
         return
-    unparsed: list[str] = []
-    for item in statement.properties:
-        if not _set_index_property(table, existing, item):
-            unparsed.append(_property_text(item))
+    unparsed = [_property_text(item) for item in statement.properties if not _set_index_property(table, existing, item)]
     if unparsed:
         schema.unparsed.setdefault(_definition_key("index", table.name, existing.name), []).extend(unparsed)
 
@@ -991,6 +1061,7 @@ def _apply_sequence_statement(schema: DatabaseSchema, statement: Statement, name
         return
     if statement.action == "RENAME":
         if existing is not None and statement.new_name:
+            _rename_definition_keys(schema, frozenset({"sequence"}), (), existing.name, statement.new_name)
             existing.name = statement.new_name
         return
     if statement.action == "ADD":
@@ -1059,11 +1130,7 @@ def _property_text(item: Property) -> str:
     return f"{keyword} {item.text}"
 
 
-def table_details(table: Table, include_defaults: bool = False) -> dict[str, object]:
-    return schema_details(table, include_defaults)
-
-
-def schema_details(item: object, include_defaults: bool = False) -> dict[str, object]:
+def schema_details(item: DataclassInstance, include_defaults: bool = False) -> SchemaDetails:
     """Convert a schema dataclass (table, field, index, ...) to a dict for tool output.
 
     Unless ``include_defaults`` is set, attributes that are ``None`` or equal to their dataclass
@@ -1073,7 +1140,7 @@ def schema_details(item: object, include_defaults: bool = False) -> dict[str, ob
     """
     if include_defaults:
         return asdict(item)
-    details: dict[str, object] = {}
+    details: SchemaDetails = {}
     for definition in dataclass_fields(item):
         value = getattr(item, definition.name)
         if value is None:
@@ -1094,10 +1161,10 @@ def _schema_value(value: object) -> object:
     return value
 
 
-def relationship_details(relationship: Relationship) -> dict[str, object]:
-    details: dict[str, object] = {
-        "from": asdict(relationship.from_endpoint),
-        "to": asdict(relationship.to_endpoint),
+def relationship_details(relationship: Relationship) -> RelationshipDetails:
+    details: RelationshipDetails = {
+        "from": _endpoint_details(relationship.from_endpoint),
+        "to": _endpoint_details(relationship.to_endpoint),
         "cardinality": relationship.cardinality,
         "source": "configured",
     }
@@ -1106,6 +1173,10 @@ def relationship_details(relationship: Relationship) -> dict[str, object]:
     if relationship.description is not None:
         details["description"] = relationship.description
     return details
+
+
+def _endpoint_details(endpoint: RelationshipEndpoint) -> RelationshipEndpointDetails:
+    return {"database": endpoint.database, "table": endpoint.table, "fields": list(endpoint.fields)}
 
 
 def _relationship_matches(
@@ -1118,14 +1189,6 @@ def _relationship_matches(
 
     return (direction in {"both", "outgoing"} and matches(relationship.from_endpoint)) or (
         direction in {"both", "incoming"} and matches(relationship.to_endpoint)
-    )
-
-
-def _same_relationship(first: Relationship, second: Relationship) -> bool:
-    return (
-        first.from_endpoint == second.from_endpoint
-        and first.to_endpoint == second.to_endpoint
-        and first.cardinality == second.cardinality
     )
 
 
