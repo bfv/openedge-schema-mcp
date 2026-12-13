@@ -1,3 +1,3 @@
 FROM mcr.microsoft.com/devcontainers/python:3.15-bookworm
 
-RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+COPY --from=ghcr.io/astral-sh/uv:0.13.15 /uv /uvx /usr/local/bin/
