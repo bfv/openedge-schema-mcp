@@ -7,13 +7,34 @@ from collections.abc import Iterable
 from dataclasses import asdict
 from importlib.metadata import version as package_version
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .schema import SchemaCatalog, schema_details, table_details
+from .results import (
+    AddRelationshipResult,
+    Cardinality,
+    DatabaseInfo,
+    FieldMatch,
+    FieldMatchPage,
+    Page,
+    RelatedTable,
+    RelationshipDetails,
+    SchemaDetails,
+    SchemaDiff,
+    SearchMatch,
+    SearchMatchPage,
+    SequenceInfo,
+    SuggestedRelationshipPage,
+    TableContext,
+    TablePage,
+    TableSummary,
+)
+from .schema import Field as SchemaField
+from .schema import SchemaCatalog, schema_details
+from .schema import Table as SchemaTable
 from .schema_diff import compare_schema_files as _compare_schema_files
 from .schema_diff import compare_schema_refs as _compare_schema_refs
 
@@ -44,7 +65,6 @@ Database = Annotated[str, Field(description="Database name as configured in open
 Table = Annotated[str, Field(description="Table name (case-insensitive).")]
 OptionalTable = Annotated[str | None, Field(description="Optional table name (case-insensitive) to filter on.")]
 Direction = Literal["both", "outgoing", "incoming"]
-Cardinality = Literal["many-to-one", "one-to-one", "many-to-many"]
 Limit = Annotated[
     int,
     Field(ge=1, description="Maximum number of items to return; truncated is true when more matched."),
@@ -61,9 +81,9 @@ IncludeDefaults = Annotated[
 DEFAULT_LIMIT = 100
 
 
-def limited(items: Iterable[dict[str, object]], limit: int) -> dict[str, object]:
+def limited[T](items: Iterable[T], limit: int) -> Page[T]:
     """Return at most ``limit`` items as ``{"items": [...], "truncated": bool}``."""
-    selected: list[dict[str, object]] = []
+    selected: list[T] = []
     truncated = False
     for item in items:
         if len(selected) == limit:
@@ -73,13 +93,26 @@ def limited(items: Iterable[dict[str, object]], limit: int) -> dict[str, object]
     return {"items": selected, "truncated": truncated}
 
 
-def without_none(item: dict[str, object]) -> dict[str, object]:
-    """Leave out keys whose value is None, so list items only carry what is set."""
-    return {key: value for key, value in item.items() if value is not None}
+def table_summary(table: SchemaTable) -> TableSummary:
+    """A list item for a table; a table without a description has no description key."""
+    summary: TableSummary = {"name": table.name}
+    if table.description is not None:
+        summary["description"] = table.description
+    return summary
+
+
+def field_match(table: SchemaTable, table_field: SchemaField) -> FieldMatch:
+    """A list item for a field; label and validation_expression are left out when unset."""
+    match: FieldMatch = {"table": table.name, "field": table_field.name, "data_type": table_field.data_type}
+    if table_field.label is not None:
+        match["label"] = table_field.label
+    if table_field.validation_expression is not None:
+        match["validation_expression"] = table_field.validation_expression
+    return match
 
 
 @mcp.tool(annotations=READ_ONLY)
-def list_databases() -> list[dict[str, object]]:
+def list_databases() -> list[DatabaseInfo]:
     """List databases configured in openedge-project.json without exposing connection strings."""
     return catalog().databases()
 
@@ -91,30 +124,23 @@ def list_tables(
         str | None, Field(description="Case-insensitive fragment of the table name; omit to list all tables.")
     ] = None,
     limit: Limit = DEFAULT_LIMIT,
-) -> dict[str, object]:
+) -> TablePage:
     """List tables and descriptions, optionally filtering by a case-insensitive name fragment.
 
     Returns {"items": [...], "truncated": bool}; a table without a description has no description key.
     """
     schema = catalog().schema(database)
     needle = pattern.casefold() if pattern else ""
-    return limited(
-        (
-            without_none({"name": table.name, "description": table.description})
-            for table in schema.tables.values()
-            if needle in table.name.casefold()
-        ),
-        limit,
-    )
+    return limited((table_summary(item) for item in schema.tables.values() if needle in item.name.casefold()), limit)
 
 
 @mcp.tool(annotations=READ_ONLY)
-def describe_table(database: Database, table: Table, include_defaults: IncludeDefaults = False) -> dict[str, object]:
+def describe_table(database: Database, table: Table, include_defaults: IncludeDefaults = False) -> SchemaDetails:
     """Return fields, indexes, and triggers for one table.
 
     Attributes that are unset or at their default are left out unless include_defaults is true.
     """
-    return table_details(catalog().schema(database).table(table), include_defaults)
+    return schema_details(catalog().schema(database).table(table), include_defaults)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -129,7 +155,7 @@ def get_table_context(
     ] = False,
     max_related_tables: Annotated[int, Field(ge=1, description="Maximum number of related tables to return.")] = 20,
     include_defaults: IncludeDefaults = False,
-) -> dict[str, object]:
+) -> TableContext:
     """Return schema details and bounded configured-relationship context for one table.
 
     Field and index attributes that are unset or at their default are left out unless include_defaults is true.
@@ -137,10 +163,10 @@ def get_table_context(
     return catalog().table_context(
         database,
         table,
-        relationship_depth,
-        include_related_fields,
-        max_related_tables,
-        include_defaults,
+        relationship_depth=relationship_depth,
+        include_related_fields=include_related_fields,
+        max_related_tables=max_related_tables,
+        include_defaults=include_defaults,
     )
 
 
@@ -150,25 +176,17 @@ def find_field(
     field: Annotated[str, Field(description="Case-insensitive fragment of the field name.")],
     table: OptionalTable = None,
     limit: Limit = DEFAULT_LIMIT,
-) -> dict[str, object]:
+) -> FieldMatchPage:
     """Find fields by case-insensitive name, optionally within one table.
 
     Returns {"items": [...], "truncated": bool}; label and validation_expression are left out when unset.
     """
     schema = catalog().schema(database)
-    tables = [schema.table(table)] if table else schema.tables.values()
+    tables = [schema.table(table)] if table else list(schema.tables.values())
     needle = field.casefold()
     return limited(
         (
-            without_none(
-                {
-                    "table": current_table.name,
-                    "field": field_definition.name,
-                    "data_type": field_definition.data_type,
-                    "label": field_definition.label,
-                    "validation_expression": field_definition.validation_expression,
-                }
-            )
+            field_match(current_table, field_definition)
             for current_table in tables
             for field_definition in current_table.fields
             if needle in field_definition.name.casefold()
@@ -178,15 +196,15 @@ def find_field(
 
 
 @mcp.tool(annotations=READ_ONLY)
-def list_indexes(database: Database, table: Table) -> list[dict[str, object]]:
+def list_indexes(database: Database, table: Table) -> list[SchemaDetails]:
     """List indexes and ordered fields for a table; attributes at their default are left out."""
     return [schema_details(index) for index in catalog().schema(database).table(table).indexes]
 
 
 @mcp.tool(annotations=READ_ONLY)
-def list_sequences(database: Database) -> list[dict[str, object]]:
+def list_sequences(database: Database) -> list[SequenceInfo]:
     """List sequences defined in the database schema."""
-    return [asdict(sequence) for sequence in catalog().schema(database).sequences]
+    return [cast(SequenceInfo, asdict(sequence)) for sequence in catalog().schema(database).sequences]
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -197,7 +215,7 @@ def find_relationships(
         Direction,
         Field(description="With a table: relationships from it (outgoing), to it (incoming), or both."),
     ] = "both",
-) -> list[dict[str, object]]:
+) -> list[RelationshipDetails]:
     """Find configured table relationships, optionally filtered by table and direction."""
     return catalog().relationships(database, table, direction)
 
@@ -207,7 +225,7 @@ def get_related_tables(
     database: Database,
     table: Table,
     depth: Annotated[int, Field(ge=1, description="How many relationship hops to follow.")] = 1,
-) -> list[dict[str, object]]:
+) -> list[RelatedTable]:
     """Return tables connected to one table by configured relationships."""
     return catalog().related_tables(database, table, depth)
 
@@ -219,15 +237,15 @@ def find_relationship_path(
     to_database: Annotated[str, Field(description="Database of the end table.")],
     to_table: Annotated[str, Field(description="End table (case-insensitive).")],
     max_depth: Annotated[int, Field(ge=1, description="Maximum number of relationship hops in the path.")] = 4,
-) -> list[dict[str, object]]:
+) -> list[RelationshipDetails]:
     """Find the shortest configured relationship path between two tables."""
-    return catalog().relationship_path(from_database, from_table, to_database, to_table, max_depth)
+    return catalog().relationship_path(from_database, from_table, to_database, to_table, max_depth=max_depth)
 
 
 @mcp.tool(annotations=READ_ONLY)
 def suggest_relationships(
     database: Database, table: OptionalTable = None, limit: Limit = DEFAULT_LIMIT
-) -> dict[str, object]:
+) -> SuggestedRelationshipPage:
     """Suggest local relationship candidates; review them before adding configuration.
 
     Returns {"items": [...], "truncated": bool}.
@@ -254,7 +272,7 @@ def add_relationship(
     cardinality: Annotated[Cardinality, Field(description="Cardinality from from_table to to_table.")] = "many-to-one",
     name: Annotated[str | None, Field(description="Optional relationship name.")] = None,
     description: Annotated[str | None, Field(description="Optional human-readable description.")] = None,
-) -> dict[str, object]:
+) -> AddRelationshipResult:
     """Validate and add a relationship to the configured JSON catalog.
 
     This tool writes to disk: it adds the relationship to the relationship catalog file of the database
@@ -266,10 +284,10 @@ def add_relationship(
         from_fields,
         to_table,
         to_fields,
-        to_database,
-        cardinality,
-        name,
-        description,
+        to_database=to_database,
+        cardinality=cardinality,
+        name=name,
+        description=description,
     )
 
 
@@ -280,14 +298,14 @@ def search_schema(
         str, Field(description="Case-insensitive text to find in table and field names, descriptions, labels and help.")
     ],
     limit: Limit = DEFAULT_LIMIT,
-) -> dict[str, object]:
+) -> SearchMatchPage:
     """Search table names, field names, descriptions, labels, and help text.
 
     Returns {"items": [...], "truncated": bool}.
     """
     needle = query.casefold()
 
-    def matches() -> Iterable[dict[str, object]]:
+    def matches() -> Iterable[SearchMatch]:
         for table in catalog().schema(database).tables.values():
             table_text = " ".join(filter(None, [table.name, table.description, table.dump_name])).casefold()
             if needle in table_text:
@@ -344,7 +362,7 @@ def compare_schema_files(
     include_delta_df: _IncludeDeltaDf = False,
     renames: _Renames = None,
     unique_index_mode: _UniqueIndexMode = "inactive",
-) -> dict[str, object]:
+) -> SchemaDiff:
     """Compare two .df schema files and classify the changes; optionally return a delta .df.
 
     Matching and the delta follow the OpenEdge incremental dump (prodict/dump/_dmpincr.p).
@@ -353,11 +371,11 @@ def compare_schema_files(
         base_schema_file,
         target_schema_file,
         catalog().project_file.parent,
-        database,
-        include_delta_df,
-        renames,
-        unique_index_mode,
-        allow_schema_files_outside_project(),
+        database=database,
+        include_delta_df=include_delta_df,
+        renames=renames,
+        unique_index_mode=unique_index_mode,
+        allow_outside_project=allow_schema_files_outside_project(),
     )
 
 
@@ -373,7 +391,7 @@ def compare_schema_refs(
     include_delta_df: _IncludeDeltaDf = False,
     renames: _Renames = None,
     unique_index_mode: _UniqueIndexMode = "inactive",
-) -> dict[str, object]:
+) -> SchemaDiff:
     """Compare one .df schema file across two Git refs and classify the changes; optionally return a delta .df.
 
     Reads the file from the Git repository that contains openedge-project.json, without changing the working
@@ -384,10 +402,10 @@ def compare_schema_refs(
         target_ref,
         schema_file,
         catalog().project_file.parent,
-        database,
-        include_delta_df,
-        renames,
-        unique_index_mode,
+        database=database,
+        include_delta_df=include_delta_df,
+        renames=renames,
+        unique_index_mode=unique_index_mode,
     )
 
 

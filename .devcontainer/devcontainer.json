@@ -4,7 +4,7 @@
     "dockerfile": "Dockerfile"
   },
   "remoteUser": "vscode",
-  "postCreateCommand": "uv sync --directory openedge-schema-mcp --extra dev",
+  "postCreateCommand": "uv sync --directory openedge-schema-mcp",
   "customizations": {
     "vscode": {
       "settings": {
