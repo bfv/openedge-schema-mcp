@@ -1,5 +1,6 @@
 import difflib
 import json
+import sys
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +14,8 @@ from openedge_schema_mcp.schema import (
     Relationship,
     RelationshipEndpoint,
     SchemaCatalog,
+    _exclusive_file_lock,
+    _lock_key,
     Trigger,
     parse_df,
     schema_details,
@@ -200,6 +203,21 @@ def test_adds_relationship_to_catalog_and_avoids_duplicates(tmp_path: Path, spor
     assert document["relationships"][0]["from"]["table"] == "OrderLine"
 
 
+def test_add_relationship_stores_names_as_the_schema_spells_them(tmp_path: Path, sports_project: Path) -> None:
+    catalog = SchemaCatalog(sports_project)
+
+    catalog.add_relationship("sports2020", "order", ["custnum"], "CUSTOMER", ["CUSTNUM"])
+
+    document = json.loads((tmp_path / "schema-relations" / "sports2020.json").read_text(encoding="utf-8"))
+    assert document["relationships"] == [
+        {
+            "from": {"table": "Order", "fields": ["CustNum"]},
+            "to": {"table": "Customer", "fields": ["CustNum"]},
+            "cardinality": "many-to-one",
+        }
+    ]
+
+
 def test_duplicate_relationship_ignores_name_and_description(sports_project: Path) -> None:
     catalog = SchemaCatalog(sports_project)
 
@@ -213,14 +231,44 @@ def test_duplicate_relationship_ignores_name_and_description(sports_project: Pat
     assert "description" not in duplicate["relationship"]
 
 
+def test_parsing_one_database_does_not_block_another(write_project: WriteProject, sports_schema_file: Path) -> None:
+    project_file = write_project(
+        {
+            "dbConnections": [
+                {"name": "slow", "schemaFile": str(sports_schema_file)},
+                {"name": "fast", "schemaFile": str(sports_schema_file)},
+            ]
+        }
+    )
+    catalog = SchemaCatalog(project_file)
+    slow_parse_started = threading.Event()
+    release_slow_parse = threading.Event()
+
+    def parse(database_name: str, schema_file: Path | str) -> object:
+        if database_name == "slow":
+            slow_parse_started.set()
+            assert release_slow_parse.wait(timeout=10)
+        return parse_df(database_name, schema_file)
+
+    with patch("openedge_schema_mcp.schema.parse_df", side_effect=parse), ThreadPoolExecutor(max_workers=1) as executor:
+        slow = executor.submit(catalog.schema, "slow")
+        assert slow_parse_started.wait(timeout=10)
+        try:
+            # Runs while "slow" is still being parsed; with one shared lock this call would wait for it.
+            assert catalog.schema("fast").name == "fast"
+        finally:
+            release_slow_parse.set()
+        assert slow.result(timeout=10).name == "slow"
+
+
 def test_concurrent_add_relationship_calls_keep_every_relationship(tmp_path: Path, sports_project: Path) -> None:
     relationships = [
         ("OrderLine", ["OrderNum"], "Order", ["OrderNum"]),
         ("Order", ["CustNum"], "Customer", ["CustNum"]),
-        ("Order", ["SalesRep"], "Salesrep", ["SalesRep"]),
+        ("Order", ["SalesRep"], "SalesRep", ["SalesRep"]),
         ("Invoice", ["CustNum"], "Customer", ["CustNum"]),
         ("Invoice", ["OrderNum"], "Order", ["OrderNum"]),
-        ("OrderLine", ["Itemnum"], "Item", ["Itemnum"]),
+        ("OrderLine", ["ItemNum"], "Item", ["ItemNum"]),
     ]
     catalog = SchemaCatalog(sports_project)
     barrier = threading.Barrier(len(relationships) * 2)
@@ -242,6 +290,51 @@ def test_concurrent_add_relationship_calls_keep_every_relationship(tmp_path: Pat
         for entry in document["relationships"]
     ) == sorted((from_table, to_table, fields[0]) for from_table, fields, to_table, _ in relationships)
     assert leftovers == []
+
+
+def test_separate_catalogs_on_one_project_keep_every_relationship(tmp_path: Path, sports_project: Path) -> None:
+    # Separate catalogs have separate thread locks, like two server processes on the same project.
+    relationships = [
+        ("OrderLine", ["OrderNum"], "Order", ["OrderNum"]),
+        ("Order", ["CustNum"], "Customer", ["CustNum"]),
+        ("Order", ["SalesRep"], "Salesrep", ["SalesRep"]),
+        ("Invoice", ["CustNum"], "Customer", ["CustNum"]),
+        ("Invoice", ["OrderNum"], "Order", ["OrderNum"]),
+        ("OrderLine", ["Itemnum"], "Item", ["Itemnum"]),
+    ]
+    catalogs = [SchemaCatalog(sports_project) for _ in relationships]
+    barrier = threading.Barrier(len(relationships))
+
+    def add(index: int) -> bool:
+        barrier.wait()
+        return catalogs[index].add_relationship("sports2020", *relationships[index])["created"]
+
+    with ThreadPoolExecutor(max_workers=len(relationships)) as executor:
+        created = list(executor.map(add, range(len(relationships))))
+
+    document = json.loads((tmp_path / "schema-relations" / "sports2020.json").read_text(encoding="utf-8"))
+    assert created == [True] * len(relationships)
+    assert len(document["relationships"]) == len(relationships)
+
+
+def test_relationship_file_lock_times_out_while_another_holder_keeps_it(tmp_path: Path) -> None:
+    relations_file = tmp_path / "sports2020.json"
+    # The second lock opens its own handle on the lock file, as another process would.
+    with (
+        _exclusive_file_lock(relations_file),
+        pytest.raises(TimeoutError),
+        _exclusive_file_lock(relations_file, timeout=0.2),
+    ):
+        pass
+    # Released: the lock can be taken again.
+    with _exclusive_file_lock(relations_file, timeout=0.2):
+        pass
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="extended-length paths exist only on Windows")
+def test_lock_key_ignores_the_extended_length_prefix_and_case() -> None:
+    assert _lock_key(Path("\\\\?\\C:\\Data\\sports2020.json")) == _lock_key(Path("c:\\data\\SPORTS2020.json"))
+    assert _lock_key(Path("\\\\?\\UNC\\server\\share\\db.json")) == _lock_key(Path("\\\\server\\share\\db.json"))
 
 
 def test_failed_relationship_write_removes_temporary_file(tmp_path: Path, sports_project: Path) -> None:

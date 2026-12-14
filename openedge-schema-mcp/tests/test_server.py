@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,13 @@ def examples_project(monkeypatch: pytest.MonkeyPatch, examples_project_file: Pat
 
 def test_uses_mcp_v2_server() -> None:
     assert isinstance(mcp, MCPServer)
+
+
+def test_instructions_only_name_existing_tools() -> None:
+    assert mcp.instructions == server.INSTRUCTIONS
+    named = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", server.INSTRUCTIONS)) - {"schema_relations"}
+    assert named
+    assert named <= set(TOOLS)
 
 
 def test_tool_calls_share_one_catalog_and_parsed_schema(examples_project: Path) -> None:
