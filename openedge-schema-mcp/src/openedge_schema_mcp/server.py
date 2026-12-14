@@ -38,7 +38,26 @@ from .schema import Table as SchemaTable
 from .schema_diff import compare_schema_files as _compare_schema_files
 from .schema_diff import compare_schema_refs as _compare_schema_refs
 
-mcp = MCPServer("OpenEdge Schema", version=package_version("openedge-schema-mcp"))
+INSTRUCTIONS = """\
+Answers questions about OpenEdge database schemas from the .df files configured in openedge-project.json; \
+it never connects to a database.
+
+- Start with list_databases to get the database names the other tools expect.
+- For one table, get_table_context gives fields, indexes and related tables in one call; describe_table \
+gives only the table itself.
+- To write a join, use find_relationship_path between the two tables, or find_relationships for one table. \
+These only know relationships from the relationship catalog (schema-relations/<database>.json).
+- suggest_relationships proposes candidates from field names and unique indexes. Review them before calling \
+add_relationship, the only tool that writes to disk.
+- List tools return {"items": [...], "truncated": bool}; when truncated is true, narrow the query or raise limit.
+- compare_schema_files compares two .df files; compare_schema_refs compares one .df file across two Git refs. \
+Both can return the delta .df that turns the base into the target."""
+
+mcp = MCPServer(
+    "OpenEdge Schema",
+    version=package_version("openedge-schema-mcp"),
+    instructions=INSTRUCTIONS,
+)
 
 
 _catalogs: dict[Path, SchemaCatalog] = {}
@@ -327,7 +346,11 @@ _CompareDatabase = Annotated[
 _IncludeDeltaDf = Annotated[
     bool,
     Field(
-        description="Also return the Data Administration delta .df (as text in delta_df) that turns base into target."
+        description=(
+            "Also return the Data Administration delta .df (as text in delta_df) that turns base into target. "
+            "Its trailer declares cpstream=UTF-8 with a UTF-8 byte count: save it as UTF-8 without a BOM, "
+            "keeping its line endings."
+        )
     ),
 ]
 _Renames = Annotated[

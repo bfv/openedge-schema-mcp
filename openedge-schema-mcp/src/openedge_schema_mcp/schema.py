@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import codecs
+import hashlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import MISSING, asdict, dataclass, field, fields as dataclass_fields, is_dataclass
 from pathlib import Path
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
+import time
 from typing import TYPE_CHECKING, Any, cast
 
 from .df_parser import Property, Statement, parse_df_document, trailer_codepage
@@ -221,7 +226,9 @@ class SchemaCatalog:
         self.project_file = Path(project_file or "openedge-project.json").resolve()
         # Parsed schemas keyed by database and .df path, with the file signature they were parsed from.
         self._schemas: dict[tuple[str, Path], tuple[tuple[int, int], DatabaseSchema]] = {}
-        self._schemas_lock = threading.Lock()
+        # One lock per cache key, so parsing a large .df does not hold up calls for other databases.
+        self._schema_locks: dict[tuple[str, Path], threading.Lock] = {}
+        self._schema_locks_lock = threading.Lock()
         # The project file contents, with the file signature they were read from.
         self._project_cache: tuple[tuple[int, int], JsonObject] | None = None
         # Validated relationships, valid while the relationship files and the schemas they refer to are unchanged.
@@ -245,7 +252,9 @@ class SchemaCatalog:
         name: str = connection["name"]
         key = (name.casefold(), schema_path)
         signature = _file_signature(schema_path)
-        with self._schemas_lock:
+        with self._schema_locks_lock:
+            lock = self._schema_locks.setdefault(key, threading.Lock())
+        with lock:
             cached = self._schemas.get(key)
             if cached is not None and signature is not None and cached[0] == signature:
                 return cached[1]
@@ -476,8 +485,16 @@ class SchemaCatalog:
 
         relations_file = self._relationships_directory() / f"{database}.json"
         relationship = self._parse_relationship(entry, database, relations_file)
-        # Hold the lock from the duplicate check to the write, so concurrent calls cannot overwrite each other.
-        with self._relationships_lock:
+        # Store table and field names as the schema spells them, not as the caller typed them.
+        entry["from"] = {
+            "table": relationship.from_endpoint.table,
+            "fields": list(relationship.from_endpoint.fields),
+        }
+        to_entry["table"] = relationship.to_endpoint.table
+        to_entry["fields"] = list(relationship.to_endpoint.fields)
+        # Hold the locks from the duplicate check to the write, so concurrent calls cannot overwrite each other:
+        # the thread lock for calls in this server, the file lock for other server processes on the same project.
+        with self._relationships_lock, _exclusive_file_lock(relations_file):
             existing = next((item for item in self._load_relationships() if item.key == relationship.key), None)
             if existing is not None:
                 return {"created": False, "relationship": relationship_details(existing)}
@@ -721,6 +738,72 @@ def _json_indent(text: str) -> str | int:
     if whitespace.startswith("\t"):
         return "\t"
     return len(whitespace)
+
+
+_FILE_LOCK_TIMEOUT_SECONDS = 30.0
+
+
+@contextmanager
+def _exclusive_file_lock(path: Path, timeout: float = _FILE_LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
+    """Hold an exclusive lock for ``path`` that other processes respect as well.
+
+    The lock lives on a separate file in the temporary directory, so no lock file appears next to ``path``
+    (in the project's repository). The operating system releases it when the process ends, so a crash
+    leaves no stale lock behind.
+    """
+    digest = hashlib.sha256(_lock_key(path).encode("utf-8")).hexdigest()[:32]
+    lock_path = Path(tempfile.gettempdir()) / f"openedge-schema-mcp-{digest}.lock"
+    deadline = time.monotonic() + timeout
+    with lock_path.open("a+b") as handle:
+        while True:
+            try:
+                _lock_file(handle.fileno())
+                break
+            except OSError as error:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Another process kept {path} locked for {timeout:g} seconds.") from error
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            _unlock_file(handle.fileno())
+
+
+def _lock_key(path: Path) -> str:
+    """The same string for every spelling of ``path`` that callers produce.
+
+    This does not use ``Path.resolve()``: on Windows it sometimes returns the extended-length form
+    (``\\\\?\\C:\\...``) while another thread creates a directory on the path, and two threads would then
+    lock different files.
+    """
+    key = os.path.normcase(os.path.abspath(path))
+    if sys.platform == "win32":
+        if key.startswith("\\\\?\\unc\\"):
+            key = "\\\\" + key[len("\\\\?\\unc\\") :]
+        elif key.startswith("\\\\?\\"):
+            key = key[len("\\\\?\\") :]
+    return key
+
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _lock_file(descriptor: int) -> None:
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+
+    def _unlock_file(descriptor: int) -> None:
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _lock_file(descriptor: int) -> None:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock_file(descriptor: int) -> None:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
 
 
 def _file_signature(path: Path) -> tuple[int, int] | None:

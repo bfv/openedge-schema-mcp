@@ -115,7 +115,7 @@ compare_schema_refs(
 
 Paths are resolved against the directory of `openedge-project.json` (see `OPENEDGE_PROJECT_FILE`), not the working directory of the server process. A relative `base_schema_file` or `target_schema_file` is relative to that directory. Both files must be inside the project directory or one of its subdirectories, checked after symbolic links and `..` are resolved. To compare exports stored elsewhere, set `OPENEDGE_SCHEMA_ALLOW_OUTSIDE_PROJECT=1` in the server's `env` in `.vscode/mcp.json`; the setting belongs to the user's configuration, so the model cannot turn it on. `schema_file` must be a relative `.df` path inside the project directory, and the Git repository is the one that contains the project file. Optionally set `database` to name the compared schema in the response. The result groups table, field, index, and sequence changes (added, removed, renamed, modified), summarizes `additive_changes`, `potential_data_migrations`, and `breaking_changes`, and lists `warnings` such as area changes or unique indexes that are created inactive. Only the change kinds that occur are listed: empty lists, the classification texts of change kinds that do not occur, and an empty `warnings` list are left out.
 
-Set `include_delta_df=true` to also return a UTF-8 Data Administration delta file in `delta_df`. It contains the required PSC trailer and byte count and uses the line endings of the target `.df`; it is returned as text and is not written to disk.
+Set `include_delta_df=true` to also return a UTF-8 Data Administration delta file in `delta_df`. It contains the required PSC trailer and byte count and uses the line endings of the target `.df`; it is returned as text and is not written to disk. Save it as UTF-8 without a byte order mark and keep its line endings: the trailer declares `cpstream=UTF-8` and the byte count is computed for that encoding, so a file saved in another code page (such as 1252) loads with the wrong characters or a wrong byte count.
 
 ```text
 compare_schema_files(
@@ -144,6 +144,8 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and create
     "openedge-schema": {
       "command": "uvx",
       "args": [
+        "--constraints",
+        "https://github.com/bfv/openedge-schema-mcp/releases/download/vX.Y.Z/constraints.txt",
         "--from",
         "git+https://github.com/bfv/openedge-schema-mcp.git@vX.Y.Z#subdirectory=openedge-schema-mcp",
         "openedge-schema-mcp"
@@ -157,6 +159,8 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and create
 }
 ```
 
+Installing from a Git tag does not use the project's `uv.lock`, so without `--constraints` the dependencies (such as `mcp`) resolve to their newest allowed versions whenever the cache is refreshed. Each release has a `constraints.txt` asset with the dependency versions the release was tested with; use the same tag in both URLs. Releases before the first one with this asset have no `constraints.txt`: leave out the two `--constraints` lines for those.
+
 ### 4.1 Use Python directly (without `uv/uvx`)
 
 Install Python 3.12 or newer and Git. Create a virtual environment in the project root and install the release tag with `pip`; Git is required by `pip` to fetch the repository, and `pip` installs the package dependencies automatically.
@@ -165,17 +169,17 @@ On Windows, run:
 
 ```powershell
 py -3.12 -m venv .venv
-.venv\Scripts\python.exe -m pip install "git+https://github.com/bfv/openedge-schema-mcp.git@vX.Y.Z#subdirectory=openedge-schema-mcp"
+.venv\Scripts\python.exe -m pip install -c https://github.com/bfv/openedge-schema-mcp/releases/download/vX.Y.Z/constraints.txt "git+https://github.com/bfv/openedge-schema-mcp.git@vX.Y.Z#subdirectory=openedge-schema-mcp"
 ```
 
 On macOS or Linux, run:
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install "git+https://github.com/bfv/openedge-schema-mcp.git@vX.Y.Z#subdirectory=openedge-schema-mcp"
+.venv/bin/python -m pip install -c https://github.com/bfv/openedge-schema-mcp/releases/download/vX.Y.Z/constraints.txt "git+https://github.com/bfv/openedge-schema-mcp.git@vX.Y.Z#subdirectory=openedge-schema-mcp"
 ```
 
-Replace `vX.Y.Z` with a published release tag. Then configure `.vscode/mcp.json` to run the virtual environment's Python directly. On Windows:
+Replace `vX.Y.Z` with a published release tag, in both places; `-c` installs the dependency versions the release was tested with. Then configure `.vscode/mcp.json` to run the virtual environment's Python directly. On Windows:
 
 ```json
 {
@@ -196,7 +200,7 @@ On macOS or Linux, set `command` to `${workspaceFolder}/.venv/bin/python`. Resta
 
 `OPENEDGE_SCHEMA_RELATIONS_DIR` sets the directory where `add_relationship` creates and updates `<database>.json` files. It overrides `schemaRelationsDirectory` in `openedge-project.json`; remove this environment variable when the project-file setting should control the catalog location. Replace `vX.Y.Z` with a published release tag. Pushing a `vX.Y.Z` tag starts the release workflow, which validates the tag, runs the test suite, and creates the GitHub release. For the `uvx` configuration in section 4, `uvx` downloads and caches the source from that exact tag. Restart the MCP server from the VS Code MCP view after saving this file.
 
-To upgrade a `uvx` installation, change `@vX.Y.Z` to the required release tag, then restart the MCP server. For a Python installation, install the required release tag again as shown in section 4.1. Do not point production projects at `main`, because that would allow unreviewed server changes to alter the project setup.
+To upgrade a `uvx` installation, change `vX.Y.Z` to the required release tag in both URLs, then restart the MCP server. For a Python installation, install the required release tag again as shown in section 4.1. Do not point production projects at `main`, because that would allow unreviewed server changes to alter the project setup.
 
 ### Local checkout alternative
 
